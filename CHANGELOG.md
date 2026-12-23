@@ -1,5 +1,101 @@
 # Changelog
 
+## unreleased — PREVENT-PI-004 scope clarification
+
+- **policy(guardrails): PREVENT-PI-004 now scoped to defaults only.** The rule previously stated "Zero network calls at runtime" without distinguishing default behavior from optional, user-configured features. Clarified: the extension makes zero network calls **by default**; optional features that the user explicitly opts into (dashboard server, BYO localhost embedder, HyDE/RAPTOR local LLM, cost-API pricing lookup) are exempt when enabled. All opt-in network paths remain audited via `// guardrails-allow PREVENT-PI-004: <reason>` inline annotations. Updated CLAUDE.md, docs/AGENT_GUARDRAILS.md, docs/vector-cortex/SECURITY_PRIVACY.md, and README.md to reflect the clarified scope. No code or scanner behavior changes — the scanner already enforced this distinction via the annotation allow-list.
+
+---
+
+## v0.11.4 (2026-07-31) — Error-Retry Hardening Sprints R8–R12
+
+- **fix(error-retry): router-wrapped infra errors stay transient (R8).** Second 2026-07-30 incident: pi's console `Error: 500:` prefix is not part of the delivered message body, so router phrasings ("No healthy target selected", "All targets failed", "Too many concurrent requests", "socket connection was closed unexpectedly") matched no known-retryable marker and the 0-token signal classified them poisoned-context on the FIRST turn — the `/clear` false alarm again. `KNOWN_RETRYABLE_TRANSIENT_PATTERN` gains the router/infra phrasings, and `classifyError` now extracts a structured HTTP status from the message/error object which wins over phrasing (429/5xx → transient, 401/403 → permanent).
+- **fix(error-retry): bare 0-token errors corroborate via the repeat detector (R9).** 0-token ≠ deterministic rejection when a router fronts the provider (the request never reaches any model). Signal 3 now returns `transient`; a narrow `bare-0-token-error` signature fallback lets the repeat detector upgrade at threshold (default 3). Text-specific deterministic signals stay first-turn poisoned — the 2026-07-28 behavior is preserved.
+- **feat(error-retry): provider-outage advisory (R10).** When `consecutiveErrors` crosses `providerOutageAdviseThreshold` (default 3, `MEGACOMPACT_PROVIDER_OUTAGE_THRESHOLD`, 0 disables), ONE calm user-role advisory per outage episode: provider is flapping, retries continue automatically, context is fine — do NOT clear or reset. Resets on success; distinct from the poisoned `/clear` advise. Dashboard event `provider_outage_advised`.
+- **feat(error-retry): decision observability (R11).** `classifyErrorDetailed()` returns `{ category, signal, httpStatus }` naming the exact rule that fired; poisoned/outage dashboard events + logs now carry `signal`, `rawText` (500-char cap), and `httpStatus`. New `repeat-upgrade-declined` log makes the guard visible.
+- **feat(error-retry): signature normalization (R12).** `extractErrorSignature` normalizes volatile tokens (model aliases, IPs, hex ids, retry counts, 4+-digit numbers) so alternating-but-equivalent errors accumulate repeat count instead of resetting it. 3-digit HTTP statuses survive; the R9 fallback is preserved.
+- **Tests:** 19 new red-first regression tests in `mega-compact-s38.test.ts` (77/77). Full suite: 0 failures across 89 files; lint + guardrails + regression clean. Details: `docs/AI_ERROR_RETRY_FINDINGS.md` §8.
+
+---
+
+## v0.11.3 (2026-07-30) — Known-Retryable Guard for Poisoned-Context Upgrade
+
+- **fix(error-retry): R3 transient→poisoned-context upgrade now skips known-retryable errors.** The repeat-detection logic upgraded `transient` → `poisoned-context` after `poisonedContextRepeatThreshold` (default 3) identical error signatures regardless of error type — an API timeout ×3 fired the `/clear or /new` poisoned-context message, a false positive. Fix: a single source of truth, `KNOWN_RETRYABLE_TRANSIENT_PATTERN` / `isKnownRetryableTransient()` in `error-classifier.ts`, now defines which errors are known-retryable (network, timeout, 5xx, 429/rate-limit, max-output-token) and is shared by BOTH the classifier's transient-marker stage and the repeat-upgrade guard in `agent-handlers.ts`, so the two can no longer drift. Coverage includes the incident's actual "timed out" phrasing (which `/timeout/` does not match), `ETIMEDOUT`, `socket hang up`, and 429/rate-limit — all of which slipped through the first-pass regex. Also fixed deeper down: a 0-token "timed out" turn was classified poisoned on the FIRST turn via the 0-token signal (markers are now checked before it). Non-network deterministic rejections (like the 2026-07-28 "Request failed — please retry." incident) still upgrade correctly. Regression tests: R7(a)–R7(g) + classifier units in `mega-compact-s38.test.ts` (written red-first). Docs updated in `AI_ERROR_RETRY_FINDINGS.md §7`.
+
+---
+
+## v0.8.26 (2026-07-28) — Documentation Release
+
+- **docs: complete release notes for v0.8.25.** The RAPTOR promotion release shipped without CHANGELOG or RELEASE_NOTES entries — v0.8.26 publishes the complete notes and README/INDEX_MAP updates so the published package itself carries accurate documentation. No code changes.
+- **chore**: biome reflow + package-lock sync (`7a15b05`, behavior-neutral). `2447e30` (the QA fixes) shipped inside the v0.8.25 tag itself.
+
+---
+
+## v0.8.25 (2026-07-28) — RAPTOR Promotion: Multi-Level Retrieval + Per-Turn Tracking + Retry Engine Redesign
+
+**The RAPTOR memory hierarchy goes live — serving multi-level recall by default, tracking every turn, and hardening against compact poisoning.**
+
+- **feat(raptor): S25 promotion — serving is real (`f65e477`).** Shadow mode now gates the SERVE path, not just build logging. `built_at` freshness guard skips stale trees; per-session `raptorCache` removes per-recall O(n·leaves) rehydrate; `RAPTOR_INJECT_SUMMARIES` prepends a hierarchical overview header (root + top level-1 clusters) to recall blocks; `raptor_serve` telemetry for canary p95 monitoring. Acceptance tests for gates, staleness, summary format, and p95.
+- **feat(raptor): S42B — multi-level retrieval wired to recall (`f65e477`).** `RAPTOR_MULTILEVEL_ENABLED` (default ON) activates level-weighted scoring across the RAPTOR tree with leaf expansion and MMR re-rank. Cluster hits surface synthetic `Recalled cluster summary` blocks. 4 acceptance tests.
+- **feat(raptor): S42D — build history + freshness tracking (`f65e477`).** New `raptor_build_history` table records coherence score + leaf count per build; `compact` pipeline skips rebuilds when a tree is within `RAPTOR_FRESHNESS_HOURS` and <20% drift. `isRaptorTreeFresh` fails closed on any ambiguity.
+- **feat(tracking): S48 — per-turn vector tracking + conversation branching (`f65e477`).** `turns`, `turn_recall`, `conversation_branches` tables; a `forkConversation` primitive for recall-fork between session branches.
+- **fix(boundary): single-pass `isPairSafe` rewrite (`f65e477`).** Handles arbitrary toolCall/toolResult interleavings. 9 regression tests. PREVENT-PI-002.
+- **perf(dedup): atomic mirror upserts (`f65e477`).** `ON CONFLICT DO UPDATE ... RETURNING` replaces read-then-write for checkpoint mirrors — race-safe under concurrent events.
+- **feat(s38): R1–R4 retry engine redesign (`f65e477`).** In-flight nudge dedup (R1), session-global cap `errorRetrySessionMax=3` (R2), poisoned-context detector recognizing 0-token-error / orphaned-toolResult / generic-response signatures with `/clear` advise and guarded compact per signature (R3), turn hygiene guarantees (R4). 13 new tests. Dashboard telemetry (R7).
+- **docs**: README troubleshooting, status updates for S40-S47 RAG specs, sprint bookkeeping (`0e7c84c`, `0d36c3c`).
+- **fix(raptor/merge): resolution cleanups (`2447e30`).** Shadow+staleness guard wired correctly into `raptorOverviewBlock`; orphaned leaf hits skip cleanly; committed agent-state files scrubbed.
+
+**Migration:** none. Full gate green: 745 tests, build, lint, regression, guardrails.
+
+---
+
+## v0.8.24 (2026-07-27) — Mega-Runtime Decomposition (Phase 1 + 2 + 2d Maximal Split)
+
+- **refactor(mega-runtime): maximal decomposition of the runtime monolith (`1278fbc`, `2750101`, `73ef57d`).** The `extensions/mega-runtime/` barrel pattern is extended across the entire runtime: `runtime.ts` (~437 lines, delegates-only) plus focused per-section modules (`effects.ts`, `game-state.ts`, `perf.ts`, `pressure-getters.ts`, etc.). No behavior change — pure structural split following the project rule that no `.ts` file grows past ~500 lines. Merge: `0d9c14a`.
+- **chore(release): v0.8.24 (`10e1af3`) + package-lock sync (`83660b7`).**
+
+No migration required — fully backward-compatible. Full gate green.
+
+## v0.8.23 (2026-07-27) — S42A Multi-Level RAPTOR Retrieval Engine
+
+- **feat(raptor): S42A multi-level retrieval engine (`1b78948`).** `src/dedup/raptor/multilevel.ts` implements level-weighted RAPTOR scoring with leaf expansion, build-history freshness metadata, and `raptorSearchHits()` entry; feature flags (`RAPTOR_MULTILEVEL_ENABLED`, `RAPTOR_LEAF_EXPANSION`) default ON per the S42 re-plan; extractive cluster summaries are permanent (S42C Ollama enrichment deleted — keeps PREVENT-PI-004 compliance without an exception). 9 new tests. **Note:** the engine is not yet wired into `VectorStore` — that is the pending S42B sub-sprint; zero runtime behavior change until wired. Merge: `872ee04`.
+- **chore(release): v0.8.23 (`53a7edd`).**
+
+No migration required — fully backward-compatible. Full gate green.
+
+## v0.8.22 (2026-07-27) — BSD 3-Clause License + S40–S47 RAG Specs + S40A Importance Engine
+
+- **license: switch to BSD 3-Clause (`e894c4a`, `2ad8a02`).**
+- **feat(importance): S40A core scoring engine (`f24311f`).** New `src/importance.ts` scores chunks/checkpoints for retention priority. **Note:** not yet wired into `compactSession()` — that is the pending S40B sub-sprint.
+- **fix(s38.5): compact-dedup race guard on `session_before_compact` (`8569ffb`, `222038e`).** Segments compacted by an earlier handler pass are no longer re-processed by the dedup mirror in the same compaction event. Postmortem: `docs/specs/postmortem-already-compacted-race.md`.
+- **docs(specs): S26–S33 RAG specs renumbered to S40–S47 (`0bd55c0`) + rewritten to remove mock-data language with all feature flags default ON (`08fe915`).** ⚠ This renumbering collides with earlier shipped sprint numbers (S40 dashboard overhaul, S41 tiered threshold, S42 auto-continue, S43 auto-trigger, S44–S47 game mode) — see the numbering note in `ROADMAP.md`/`BACKLOG.md`.
+- **refactor(PR0): barrel splits for `src/vectorStore.ts` + global index (`f6d4383`) and `extensions/dashboard-server` `html.ts`/`server.ts` (`b141fb0`).** Structural only.
+- **chore(release): v0.8.22 (`e04bc55`).**
+
+No migration required — fully backward-compatible. Full gate green.
+
+## v0.8.21 (2026-07-27) — ESC Cancel Fix + S39 Session Charts + S40 Context Gauges
+
+- **fix(error-retry): ESC/Ctrl-C abort skips all retry nudges — new `'cancelled'` category (`5742881`).** When a user pressed ESC mid-task, pi's `app.interrupt` keybinding called `agent.abort()`, producing a `turn_end` with `stopReason: "aborted"`. The S38 error-retry classifier matched `s.includes('aborted')` at line 112 and returned `'transient'` — identical to a provider 5xx or network timeout. The safety net then fired up to 5 blind retry nudges (`"[mega-compact] the last turn ended with an error; please retry."`), re-running the task the user explicitly cancelled. **Fix:** introduces a `'cancelled'` error category (like `'compaction-noop'` and `'context-overflow'`) with an early `if (sr === 'aborted') return 'cancelled'` guard that fires right after the `'length'` short-circuit — before any text-based matching. The old `s.includes('aborted') → 'transient'` path is removed (replaced with a comment). The `turn_end` handler's `'cancelled'` branch resets both `errorRetryCount` and `consecutiveErrors` to 0 (a cancel is not a failure for circuit-breaker purposes) and emits `error_retry_cancelled` to the dashboard event stream. **No new env vars** — the category is a pure short-circuit of the existing retry logic. Tests: 4 new (classifier abort→cancelled, defense "error" with "aborted" in message → transient, integration no-nudge, integration counter-reset). `extensions/mega-events/error-classifier.ts` (+7), `extensions/mega-events/agent-handlers.ts` (+14), `extensions/mega-compact-s38.test.ts` (+36).
+- **feat(s39): sessions tab with stacked memory graph + SSE real-time updates (`e73eba4` → `62814a1`).** New SQLite tables `session_heartbeats` + `token_samples` with a heartbeat hook that records token usage on every `turn_end`. Backend endpoints: `GET /api/sessions` (snapshot) + `GET /api/sessions/timeseries` (per-session time-series, `?since=` + `?sessionId=`). SSE stream at `/api/sessions/events` using `Last-Event-ID` resumable-stream pattern. Frontend: `recharts` `AreaChart` with stacked fills, auto-updating every heartbeat. Files: `extensions/mega-events/session-heartbeat.ts` (new), `extensions/dashboard-server/routes.ts`, `extensions/dashboard-client/src/SessionsTab.tsx` (new).
+- **feat(s40): per-session context gauges on Overview tab (`3ae34b6` → `bb460cc`).** Overview tab shows a stacked bar of per-repo context usage real-time via `/api/sessions` + SSE. Each session gets a proportional gauge showing context tokens vs compact limit. `lastCtxTokens` fallback handles providers that don't report usage metadata. Files: `extensions/dashboard-client/src/OverviewTab.tsx` (+40), `extensions/mega-events.ts` (wire up).
+- **fix(s40): `lastCtxTokens` fallback when provider reports no usage (`90a7b78`).** Providers without `usage.total_tokens` / `usage.input_tokens` metadata gracefully fall back to the last known value instead of showing 0.
+- **chore(deps): install + pin `recharts` in dashboard-client (`a2319a1`, `fb2f2bf`).** S39's `SessionsMemoryChart.tsx` imported `recharts`, which was declared in `package.json` but never installed — causing the deploy.sh vite build step to fail. Reinstalled; pinned to `^2.15.4`.
+- **feat: Buy Me a Coffee support link (`9e6316f`).** Adds a "Buy Me a Coffee" button to the dashboard.
+- **style: biome reflow on OverviewTab + SessionContextGauges (`87948ec`).**
+- **chore(release): v0.8.21 (`e81a1c4`).** Version bump 0.8.20 → 0.8.21 + rebuilt dashboard dist.
+
+No migration required — fully backward-compatible. Full gate: 628 pass / 0 fail in ~29s. npm-only distribution; published via `./scripts/deploy.sh 0.8.21`.
+
+## v0.8.16 (2026-07-24) — TUI Footer-Flip Fix + Cross-Process Widget Refresh + Re-Entrant Snapshot Hang Fix
+
+- **fix(state): replace re-entrant `snapshot()` in `fs.watch` with lightweight `refreshWidgetGameState` (`cc80a14`).** The `fs.watch` game-state callback called the full `this.snapshot(ctx)`, which recomputes 6 sync SQLite opens + `writeFileSync(dashboard.json)` + store writes; those store writes retrigger the SAME `fs.watch` callback (fires on every `sqlite.db*` write, including context-event checkpoint writes) → re-entrant thrash → 190s test timeout under `mega-compact.test.js` / `mega-teamrun.test.js`. New `refreshWidgetGameState(ctx)` re-reads ONLY the `game_state` row (cache already evicted in the callback) and patches the three game-mode fields (`gameMode`/`theme`/`tuiMode`) on the existing `widgetData`, then re-registers the factory via `renderWidget()`; writes nothing to the store or `dashboard.json`, so it cannot retrigger itself. **P2 cross-process refresh:** a dashboard-made theme/toggle/tui-mode change now reflects in the live TUI immediately even when pi is idle (no context event to drive `snapshot()`); `lastWidgetCtx` stashed on every `snapshot()` so the `fs.watch` callback can force a widget re-render. Guard: no-op when `widgetData` is null or `ctx` undefined. `extensions/mega-runtime/state.ts` (+56).
+- **fix(tui): P1 footer-flip + P3 dashboard parity (`34f0885`).** **P1:** the L5 ticker branch re-picked the head text every 250ms via `step = floor(Date.now()/250)`, flipping the footer line on a 250·N ms cycle (client-reported "last line keeps flipping"); now pins to the most-recent entry so the last line holds stable until a real state change. **P1 dedupe:** `pushTicker` skips consecutive identical entries (keeps ring at `TICKER_MAX` for real variety; `at` NOT refreshed on a skip). **P3:** "Next theme →" cycle button added to the dashboard ConfigTab (React) + the legacy `html.ts` settings strip — client-side cycling over already-fetched `<option>` values, no new endpoint, stays in sync with the server's `THEMES` list; `tui_display_mode` hint span `(affects the in-app TUI widget; not shown here)` added next to the TUI select. Tests: footer-stability (byte-identical across 500ms) + `pushTicker` dedupe (consecutive identical skipped, capped at `TICKER_MAX`). Files: `extensions/dashboard-server/html.ts`, `extensions/mega-runtime/state.ts` (+8 `pushTicker` dedupe), `extensions/mega-runtime/state.test.ts` (+33), `extensions/mega-runtime/widget.ts` (+8 footer pin), `extensions/mega-runtime/widget.test.ts` (+48), `extensions/dashboard-client/src/ConfigTab.tsx`.
+- **chore(deploy): track `scripts/deploy.sh` — the authoritative publish gate (`3566f3d`).** Recovers the MANDATORY release pipeline script (CLAUDE.md: "never publish by hand"). Enforces clean tree + full gate + dashboard-bundle verify before `npm publish`. Was untracked in a stash; now committed so every release runs it.
+- **chore(release): v0.8.16 (`fd65657`).** Version bump 0.8.15 → 0.8.16 + rebuilt dashboard dist.
+- **chore(release): sync `package-lock.json` to v0.8.16 (`9e34975`).** `deploy.sh` stages only `package.json` + dist (not the lockfile); this follow-up syncs the lockfile version field so the tree is clean for the next release run.
+
+No migration required — bug fixes only. Full gate: 609 pass / 0 fail in ~30s. npm-only distribution; published via `./scripts/deploy.sh 0.8.16`.
+
 ## v0.8.15 (2026-07-23) — S38 Error-Retry Safety Net + Mid-Response Disconnect Detection
 
 - **feat(error-retry): S38 error-retry safety net + circuit breaker.** Broader error-retry layer on top of S28 (`stopReason === 'length'`), catching ALL error types (provider failure, network timeout, 5xx, 429, auth, compaction-noop) with classified retry behavior.
@@ -30,7 +126,6 @@ No migration required — additive; all features behind env flags with safe defa
 - **chore:** version bump 0.7.9 → 0.8.0 (unreleased).
 
 No migration. Tests: 540+ (was 514). npm-only distribution.
-
 
 ## v0.7.9 (2026-07-19) — TUI width-overflow crash fix + guardrails compliance + audit fixes + refactor splits
 
@@ -166,6 +261,7 @@ The S16–S23 slice: pi now compacts **and continues** (no more stop-after-
 compact), cross-repo recall is wired into resume + `/mega-recall --cross-repo`
 over a machine-wide PGlite HNSW index, and the `memories` table is auto-
 reviewed + RAG-injected. Plus a multi-repo dashboard (Summary + All-repos
+
 - drift) and Slice-3 docs. Single `node:sqlite` source of truth + optional
 PGlite index; zero network (PREVENT-PI-004). See the design spec and the
 per-sprint sections below for full detail.

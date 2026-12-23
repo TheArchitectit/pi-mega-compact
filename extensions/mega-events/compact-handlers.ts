@@ -22,6 +22,7 @@ import type { MegaConfig } from "../mega-config.js";
 import { recordScore, getDedupStats } from "../../src/store/sqlite.js";
 import { evaluateAndUnlockAchievements } from "../../src/store/sqlite/game-achievements.js";
 import { resolveRepoRoot } from "../mega-config.js";
+import { safeSendInvisibleMessage } from "./send-safe.js";
 
 /**
  * Build a minimal fallback compaction so pi never runs its throwing compact().
@@ -57,13 +58,20 @@ function fallbackCompaction(
 /**
  * Debounced resume-nudge: restart the agent loop after a compaction (which
  * may have stopped it). Idempotent — one nudge per 30s, never blocks.
+ *
+ * Uses safeSendInvisibleMessage ({ deliverAs: 'followUp' } + catch-guard) so that a
+ * nudge fired during session_before_compact (which is mid-prompt-submission,
+ * so the agent can be busy) QUEUES instead of throwing
+ * "Agent is already processing. Specify streamingBehavior (steer or followUp)".
  */
-function nudgeResume(pi: ExtensionAPI, runtime: MegaRuntime): void {
+async function nudgeResume(pi: ExtensionAPI, runtime: MegaRuntime): Promise<void> {
 	try {
 		const now = Date.now();
 		if (now >= runtime.resumeNudgeUntil) {
 			runtime.resumeNudgeUntil = now + 30_000;
-			pi.sendUserMessage(
+			runtime.rt.extensionInitiatedTurn = true; // R13: suppress self-classification
+			await safeSendInvisibleMessage(
+				pi,
 				"[mega-compact] continue from the compacted context above.",
 			);
 		}
@@ -103,6 +111,34 @@ export function registerCompactHandlers(
 				activeAgents: runtime.activeAgents,
 			});
 			if (!config.auto) return {}; // let pi run its own native compaction
+
+			// S38.5: COMPACT-DEDUP RACE GUARD — pi's _runAutoCompaction fires
+			// session_before_compact from within the agent loop (after agent_end,
+			// _handlePostAgentRun → _checkCompaction → _runAutoCompaction). If a
+			// compaction just completed (within the cooldown window), pi's
+			// prepareCompaction may still see the last entry as a compaction but
+			// the extension's session_compact handler hasn't been called yet, OR
+			// the setTimeout deferred ctx.compact() from the agent_end handler is
+			// about to race. Skip the durable trim and let pi run its own compact
+			// (or no-op if the branch is already compacted). Matches the cooldown
+			// in agent-handlers.ts so both call sites are consistent.
+			const cooldownMs = config.raceGuardStrict ? 30_000 : 10_000;
+			const sinceCompact = Date.now() - (runtime.rt.lastNativeCompactAt ?? 0);
+			if (sinceCompact < cooldownMs) {
+				runtime.logger.info("before-compact-skip-recent", {
+					sessionId: runtime.rt.sessionId,
+					reason: event.reason,
+					sinceCompactMs: sinceCompact,
+					cooldownMs,
+				});
+				runtime.diagBeforeCompactSupplied++;
+				const fb = fallbackCompaction(event);
+				if (fb) {
+					return { compaction: fb.compaction };
+				}
+				return {};
+			}
+
 			try {
 				const result = driveNativeCompaction(event, runtime, config);
 				if (result && result.compaction.summary?.trim()) {
@@ -113,7 +149,7 @@ export function registerCompactHandlers(
 						tokensBefore: result.compaction.tokensBefore,
 						summaryTokens: result.compaction.estimatedTokensAfter,
 					});
-					nudgeResume(pi, runtime);
+					await nudgeResume(pi, runtime);
 					return { compaction: result.compaction };
 				}
 				// FIX "compacts but doesn't resume" + "Nothing to compact" regression:
@@ -134,7 +170,7 @@ export function registerCompactHandlers(
 						tokensBefore: fb.compaction.tokensBefore,
 						reason: event.reason,
 					});
-					nudgeResume(pi, runtime);
+					await nudgeResume(pi, runtime);
 					return { compaction: fb.compaction };
 				}
 			} catch (err) {

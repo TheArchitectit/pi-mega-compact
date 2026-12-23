@@ -41,6 +41,16 @@ export function jsonText(v: unknown): string {
   return JSON.stringify(v ?? []);
 }
 
+/** Safe JSON parse — returns `fallback` on null/undefined/corrupt input. */
+export function safeJson<T>(s: string | null | undefined, fallback: T): T {
+  if (!s) return fallback;
+  try {
+    return JSON.parse(s) as T;
+  } catch {
+    return fallback;
+  }
+}
+
 // In-process cache so the same stateDir reuses one connection (and so a fresh
 // VectorStore over the same dir shares the open DB). Cross-process durability
 // comes from reopening the same file path — proven by the integration test.
@@ -54,7 +64,7 @@ export function openStore(stateDir: string = getStateDir()): DatabaseSync {
     // instead of closeStore) would surface as "database is not open" on the
     // next reuse. Detect and evict so callers never see a dead handle.
     try {
-      existing.prepare("SELECT 1");
+      existing.exec("SELECT 1");
       return existing;
     } catch {
       cache.delete(stateDir);
@@ -63,6 +73,13 @@ export function openStore(stateDir: string = getStateDir()): DatabaseSync {
 
   if (!existsSync(stateDir)) mkdirSync(stateDir, { recursive: true });
   const db = new DatabaseSync(join(stateDir, "sqlite.db"));
+  // busy_timeout BEFORE journal_mode/schema writes: with the default 0ms a
+  // second process opening this global DB while a live session holds a WAL
+  // write/recovery lock fails instantly with SQLITE_BUSY — the "Failed to load
+  // extension: database is locked" abort that kills child pi runs (e.g. agent
+  // dispatches). 5s grace waits out transient contention; connections.ts and
+  // global-index.ts already follow this.
+  db.exec("PRAGMA busy_timeout = 5000");
   db.exec("PRAGMA journal_mode = WAL");
   db.exec("PRAGMA foreign_keys = ON");
   initSchema(db);
@@ -105,9 +122,9 @@ export function rowToCheckpoint(row: any): StoredCheckpoint {
     summary: row.summary ?? "",
     topicSummary: row.topic_summary ?? undefined,
     summaryHash: row.summary_hash ?? undefined,
-    keyDecisions: row.key_decisions ? JSON.parse(row.key_decisions) : [],
-    nextSteps: row.next_steps ? JSON.parse(row.next_steps) : [],
-    filesModified: row.files_modified ? JSON.parse(row.files_modified) : [],
+    keyDecisions: safeJson<string[]>(row.key_decisions, []),
+    nextSteps: safeJson<string[]>(row.next_steps, []),
+    filesModified: safeJson<string[]>(row.files_modified, []),
     tokenEstimate: row.token_estimate ?? 0,
     originalTokenEstimate: row.original_token_estimate ?? undefined,
     regionHash: row.region_hash ?? "",

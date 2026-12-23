@@ -25,6 +25,8 @@ export interface DashboardSnapshot {
   presetTier: string;
   /** Live 0–1 pressure ratio (currentTokens / thresholdTokens). */
   pressure: number;
+  /** VC0A: count of eval-observer latency samples (0 when disabled/absent). */
+  vcObserverSamples: number;
   config: {
     fastGatePct: number;
     thresholdTokens: number;
@@ -140,27 +142,41 @@ export interface DashboardSnapshot {
     outputRate: number;    // USD per output token (Model.cost)
   };
   /** v0.8.8 Perf dashboard: live diag counters (skip vs recompute vs replay)
-   *  for the Perf tab's "TUI lag proxy" cards. Optional for back-compat. */
+   *  for the Perf tab's "TUI lag proxy" cards. Optional for back-compat.
+   *  v0.21.9: headroomTrips added (output-headroom gate trips); readers that
+   *  don't know it stay backward-compatible. */
   diag?: {
     ctxFastGate: number;
     liveTrimFires: number;
     liveTrimReplays: number;
+    headroomTrips?: number;
   };
-  /** S38.8: error-retry state for dashboard "retries" tile. */
+  /** S38.8: error-retry state for dashboard "retries" tile.
+   *  R7 (retry redesign): sessionRetryCount / sessionMax / poisonedCount are
+   *  ADDITIVE fields — older dashboards that don't read them stay
+   *  backward-compatible. */
   retries?: {
     errorRetryCount: number;
     consecutiveErrors: number;
     maxConsecutiveErrors: number;
     errorRetryHardStop: boolean;
+    /** R2: total S38 nudges fired this session across ALL bursts. */
+    sessionRetryCount: number;
+    /** R2: session-global cap (errorRetrySessionMax). 0 = disabled. */
+    sessionMax: number;
+    /** R3/R7: number of poisoned-context events this session. */
+    poisonedCount: number;
   };
 }
 
 export class Dashboard {
+  private stateDir: string;
   private snapshotPath: string;
   private eventsPath: string;
 
   constructor(stateDir: string) {
-    if (!existsSync(stateDir)) mkdirSync(stateDir, { recursive: true });
+    this.stateDir = stateDir;
+    this.ensureDir();
     this.snapshotPath = join(stateDir, "dashboard.json");
     this.eventsPath = join(stateDir, "events.log");
   }
@@ -173,16 +189,33 @@ export class Dashboard {
     return this._lastWriteMs;
   }
 
-  /** Write a full state snapshot (atomically replaces previous). */
-  snapshot(data: DashboardSnapshot): void {
-    const t = performance.now();
-    writeFileSync(this.snapshotPath, JSON.stringify(data, null, 2) + "\n");
-    this._lastWriteMs = performance.now() - t;
+  /** Re-create the state dir if it was removed since construction. */
+  private ensureDir(): void {
+    if (!existsSync(this.stateDir)) mkdirSync(this.stateDir, { recursive: true });
   }
 
-  /** Append a timestamped JSONL event line. */
+  /** Write a full state snapshot (atomically replaces previous). Non-fatal: a
+   *  deleted/unwritable dir must never break the agent loop. */
+  snapshot(data: DashboardSnapshot): void {
+    try {
+      this.ensureDir();
+      const t = performance.now();
+      writeFileSync(this.snapshotPath, JSON.stringify(data, null, 2) + "\n");
+      this._lastWriteMs = performance.now() - t;
+    } catch {
+      /* non-fatal */
+    }
+  }
+
+  /** Append a timestamped JSONL event line. Non-fatal: a deleted/unwritable
+   *  dir must never break the agent loop. */
   event(type: string, data: Record<string, unknown>): void {
-    const line = JSON.stringify({ ts: new Date().toISOString(), type, ...data });
-    appendFileSync(this.eventsPath, line + "\n");
+    try {
+      this.ensureDir();
+      const line = JSON.stringify({ ts: new Date().toISOString(), type, ...data });
+      appendFileSync(this.eventsPath, line + "\n");
+    } catch {
+      /* non-fatal */
+    }
   }
 }

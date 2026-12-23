@@ -1,13 +1,16 @@
 /**
  * dashboard-client/src/components/ActiveReposTable.tsx — Active repos table.
  *
- * 9 columns: Repo, Model, Tier, Context %, State, Compactions s/t,
- * Cache Hits s/t, Compact s/t, CacheHit s/t.
+ * Columns: Repo, Model, Tier, Context %, State, Compactions s/t,
+ * Cache Hits s/t, Cache Hit %, Cache Read, Cache Write, Est. Saved,
+ * Compact s/t (s), CacheHit s/t (s).
  * Data from fetchServers() via useApi with 10s polling.
  */
 
 import type React from "react";
 import type { ServerEntry } from "@contracts";
+import { fmtTokens } from "@/utils/format.ts";
+import { Card, CardContent } from "../components/ui/card";
 
 export interface ActiveReposTableProps {
 	servers: ServerEntry[];
@@ -30,6 +33,10 @@ const HEADERS = [
 	"State",
 	"Compactions (s/t)",
 	"Cache Hits (s/t)",
+	"Cache Hit %",
+	"Est. Saved",
+	"Cache Read",
+	"Cache Write",
 	"Compact s/t (s)",
 	"CacheHit s/t (s)",
 ] as const;
@@ -38,20 +45,23 @@ export function ActiveReposTable({
 	servers,
 }: ActiveReposTableProps): React.ReactElement {
 	return (
-		<div className="active-repos-section">
-			<p className="legend-note">
-				Repos seen within the last 30 minutes, with their per-repo
-				cache-hit, compaction, and time-saved (est.) totals pulled live
-				from each repo&apos;s dashboard.json.
+		<Card>
+			<CardContent>
+			<p className="mb-3 text-xs text-muted-foreground">
+				Repos seen within the last 30 minutes, with their per-repo cache-hit,
+				compaction, and time-saved (est.) totals pulled live from each
+				repo&apos;s dashboard.json.
 			</p>
-			<div className="table-scroll">
-				<table className="active-repos-table">
+			<div className="overflow-x-auto">
+				<table className="w-full border-collapse text-sm">
 					<thead>
 						<tr>
 							{HEADERS.map((h, i) => (
 								<th
 									key={h}
-									className={i >= 3 && i !== 4 ? "num" : undefined}
+									className={`border-b border-border px-3 py-2 text-left font-medium text-muted-foreground${
+										i >= 3 && i !== 4 ? " text-right" : ""
+									}`}
 								>
 									{h}
 								</th>
@@ -61,7 +71,7 @@ export function ActiveReposTable({
 					<tbody>
 						{servers.length === 0 && (
 							<tr>
-								<td colSpan={9} className="repo-empty">
+								<td colSpan={HEADERS.length} className="px-3 py-4 text-muted-foreground">
 									No active repositories.
 								</td>
 							</tr>
@@ -80,9 +90,7 @@ export function ActiveReposTable({
 							};
 							return (
 								<tr key={r.repoRoot}>
-									<td title={r.repoRoot}>
-										{r.displayName || r.repoRoot}
-									</td>
+									<td title={r.repoRoot}>{r.displayName || r.repoRoot}</td>
 									<td>{r.model ?? "\u2014"}</td>
 									<td>{r.tier ?? "\u2014"}</td>
 									<td className="num">
@@ -98,6 +106,26 @@ export function ActiveReposTable({
 										{ch.session} / {ch.total}
 									</td>
 									<td className="num">
+										{r.providerCache != null
+											? `${r.providerCache.avgHitPct.toFixed(1)}%`
+											: "—"}
+									</td>
+									<td className="num">
+										{r.providerCache?.estimatedSaved != null
+											? `$${r.providerCache.estimatedSaved.toFixed(2)}`
+											: "—"}
+									</td>
+									<td className="num">
+										{r.providerCache?.cacheRead != null
+											? fmtTokens(r.providerCache.cacheRead)
+											: "—"}
+									</td>
+									<td className="num">
+										{r.providerCache?.cacheWrite != null
+											? fmtTokens(r.providerCache.cacheWrite)
+											: "—"}
+									</td>
+									<td className="num">
 										{fmtSec(ts.compact.sessionSec)} /{" "}
 										{fmtSec(ts.compact.totalSec)}
 									</td>
@@ -111,6 +139,7 @@ export function ActiveReposTable({
 					</tbody>
 				</table>
 			</div>
-		</div>
+			</CardContent>
+		</Card>
 	);
 }

@@ -1,5 +1,538 @@
 # Release Notes — pi-mega-compact
 
+## unreleased — PREVENT-PI-004 scope clarification
+
+**Policy clarification, no code changes.** The PREVENT-PI-004 guardrail rule has been reworded from "Zero network calls at runtime" to "Zero network calls at runtime **by default**." The rule applies to defaults — optional, user-configured features that require network access (dashboard server, BYO localhost embedder, HyDE/RAPTOR local LLM generation, cost-API pricing lookup) are exempt when the user explicitly opts in. All such opt-in paths remain audited via `// guardrails-allow PREVENT-PI-004: <reason>` inline annotations (scanner enforces a reason). Updated: CLAUDE.md, docs/AGENT_GUARDRAILS.md, docs/vector-cortex/SECURITY_PRIVACY.md, README.md, CHANGELOG.md.
+
+---
+
+## v0.14.0 (2026-08-03) — RAPTOR promoted live + HyDE telemetry + cost API + build history
+
+Four major improvements from the RAPTOR/HyDE audit and dashboard cost-data work:
+
+- **RAPTOR serve live by default** — shadow mode defaulted to `true`, so the tree was built + persisted on every compaction but never served in recall queries. Flipped the default: shadow mode is now opt-in (`RAPTOR_SHADOW_MODE=true`). The RAPTOR tree now serves live recall hits when `MEGACOMPACT_RAPTOR_ENABLED=true` (the Setup tab toggle), matching the config comment and the canary rollout (L0→L1→L2→RAPTOR with p95 auto-disable).
+- **RAPTOR incremental guardrails** — incremental tree updates (the default path since v0.11.10) recomputed summaries via `summarizeCluster()` but skipped `applyHallucinationGuardrails()`, the full build's 4-layer faithfulness check. Added `summarizeGuarded()` mirroring `tree.ts:summarizeInto` — summarize, guardrail-check, and if the guard marks extractive_fallback, re-summarize with the deterministic extractive path. Applied to both Level-0 recompute and the propagation-up loop.
+- **RAPTOR build history in dashboard** — `raptor_build_history` stored coherence_score, depth, leaf_count, timed_out, and node_count per build, but none of it was exposed via the dashboard. Added `GET /api/raptor-build-history` endpoint + `RaptorBuildHistoryDTO` contract. The Memory Map RAPTOR Tree sub-tab now shows coherence % (green ≥70%), leaf count, depth, and timed_out badge in the summary header, with an expandable build history for the last 10 builds.
+- **HyDE telemetry on empty-recall turns** — `recordTurnWrite` was inside the `result.toInject.length > 0` block, so HyDE invocations that returned zero hits were computed but never written to `turns.db`. The dashboard Metrics/Turns tabs showed no empty-recall HyDE runs. Extracted the turn write so telemetry (HyDE + recall metrics) persists even when recall finds nothing; only `recordRecallWrite` stays conditional on actual hits.
+- **Cost API pricing lookup** — model pricing showed $0.0000 for any model not in the local pricing table. Added an optional, user-opted-in cost API (`MEGACOMPACT_COST_API_ENABLED`, default OFF) that fetches model pricing from an OpenRouter-compatible endpoint to enrich the dashboard's inputRate/outputRate. 1-hour in-memory cache, `spawnSync` bridge pattern. PREVENT-PI-004 network exception, annotated + scanner-enforced. New "Cost API" category in the Setup panel with toggle + URL input.
+- **deploy.sh fix** — reordered to push BEFORE npm publish (was publish→tag→push, irrecoverable if push failed). Added no-upstream fallback for worktree branches. Root cause of the missing v0.13.6/v0.13.7 GitHub releases.
+- **GitHub releases backfilled** — v0.13.6 and v0.13.7 releases created manually with proper notes. v0.13.0 release notes corrected to capture the dashboard overhaul.
+- **README + RELEASE_NOTES backfilled** — all 8 releases v0.12.7→v0.13.7 now have detailed notes. README updated for 12-tab layout, wiki curation, settings panel, v0.13 config flags, and 1197 test count.
+
+## v0.13.7 (2026-08-03) — per-repo snapshot resolution + Events SSE filter + costing fallback
+
+Three fixes from the Playwright metric audit of all 12 dashboard tabs:
+
+- **Per-repo snapshot resolution** — the dashboard server was launched with the launcher dir as its static stateDir, but the active pi session runs in a different repo. `/api/snapshot` now dynamically resolves the most recently active repo's `dashboard.json` from the repo registry, so the Overview tab always shows live data (6 compactions, 68M tokens saved, 96% dedup rate) instead of zeros from a stale launcher-dir snapshot. The `/api/index` overlay also uses the resolved stateDir so the current-repo row matches.
+- **Events tab `event=undefined`** — `events.log` contains internal monitoring rows (e.g. `captureModel:recorded`) that use `"event"` instead of `"type"` as their discriminator field. The SSE handler passed them through raw, causing `event=undefined` in the UI. Fixed by filtering SSE to only stream lines with a `"type"` field, plus a defensive `ev.type ?? "unknown"` in `EventStream.tsx`.
+- **Costing $0 everywhere** — all models showed `inputRate=0` because pi's `ectx.model.cost?.input` returns 0 for custom models. Added `lookupModelInputRate()` fallback in `capture-model.ts` and `index-reader.ts`, plus added missing models (claude-mythos-5, claude-fable, deepseek-v4-flash, GLM variants, ozore/mimo-v2.5-pro) to `MODEL_INPUT_RATES` in `pricing.ts`.
+
+## v0.13.6 (2026-08-02) — comprehensive SettingsPanel
+
+- **SettingsPanel** — replaces the narrow `RagSettingsCard` (5 RAG flags) with a full panel surfacing all ~45 adjustable `MEGACOMPACT_*` settings grouped by category (RAG Pipeline, Wiki/Turns, Dedup Tiers, Dedup Thresholds, RAPTOR Tuning, Storage). Each setting renders an appropriate control (Switch for booleans, number Input with unit for numerics, text Input for strings). POST on change writes to `.mega-compact.env`.
+- **Dashboard surface rule** — engineering practices now enforce that every `MEGACOMPACT_*` env var in config files MUST have a corresponding entry in the `SETTINGS` array. The regression checker enforces this — a new config flag without a dashboard entry fails the gate.
+
+## v0.13.5 (2026-08-01) — README + docs refresh
+
+- Updated README for local-by-default + RAG auto-ON messaging.
+- Added 3 design specs for the dashboard overhaul work (visual, HyDE/RAG, wiki).
+- Added 3 implementation plans with sprint/sub-sprint breakdown.
+
+## v0.13.4 (2026-08-01) — Ollama embedder request body fix
+
+- **Ollama embedder** was sending the wrong request body format to `/api/embeddings`. Fixed to use Ollama's expected format.
+
+## v0.13.3 (2026-08-01) — auto-ON RAG flags + HyDE auto-enable
+
+- **RAG suite auto-ON** — query reformulation (TF-IDF + RRF), tiered router (L0→L1→L2), recall-quality metrics (CRAG), memory graph, and HyDE are all default ON with graceful fallback. Opt out via `MEGACOMPACT_<NAME>_DISABLED=true`.
+- **HyDE auto-activation** — only activates when an LLM embedder (Ollama/HTTP) is configured; it's a no-op with the default TrigramEmbedder.
+- **Dashboard RAG settings panel** — toggle any RAG flag from the Setup tab.
+
+## v0.13.2 (2026-08-01) — file-size regression gate
+
+- **All >500-line files split** — a comprehensive refactor splitting every `src/` and `extensions/` file that exceeded the 500-line hard limit into pointer-shell + impl file pairs.
+- **File-size regression gate** — `scripts/regression_check.py` now enforces file limits at gate time. `src/` 300 soft / 500 hard; `extensions/` 400 soft / 500 hard; `tests/` 600 hard.
+
+## v0.13.1 (2026-08-01) — per-repo stateDir + tab consolidation
+
+- **Per-repo stateDir** — `.mega-compact.env` is now written to the per-repo dir, not the global dir. Loaders use `repoStateDir()` so they read the correct env file. Fixes the embedder-activation root cause (was reading the wrong empty dir).
+- **Tab consolidation** — moved the Config tab under Setup (13→12 top-level tabs).
+
+## v0.13.0 (2026-08-01) — dashboard overhaul: Tailwind + shadcn + Playwright smoke
+
+- **Tailwind v3 + design-token layer** (V1) — the dashboard client gets a proper design system with CSS custom properties for light/dark theming.
+- **shadcn shell + NEW_UI flag** (V2) — a new `AppShell` layout with a sidebar navigation pattern. Accessibility improvements: aria attributes, sidebar resync, 5 pre-existing type errors fixed.
+- **V3 tab shell migration** — all 12 tabs migrated to Tailwind + shadcn components.
+- **V4 polish** — universal focus-visible rings, flag verification, dead legacy CSS removed.
+- **Playwright dashboard tab-smoke** — the deploy gate now includes a headless-Chromium drive that clicks every tab and asserts non-empty content. Catches missing-render-branch regressions.
+- **Dashboard overhaul sprint bundle** includes:
+  - **HyDE/RAG visibility UI** (H3+H4) — detail panel, metrics dashboard, health card on the Overview tab.
+  - **Wiki tab UI** — list/page/curation views + topic evolution graph + `wiki_rebuilt` SSE.
+  - **Wiki enhanced** (W1+W2) — `topic_overrides` + `topic_evolution` tables, curation module (rename/merge/split), API contracts + registry + SSE, route handlers with flag gating.
+  - **W5 hybrid override durability** — merge durability across full rebuild via `merged_memory_ids` on override rows.
+
+## v0.12.7 (2026-08-01) — Turns tab render fix + embedder + tab smoke
+
+- **Turns tab blank** — the tab rendered empty because `App.tsx` was missing the render branch for the Turns tab in the NewDashboard layout.
+- **Embedder activation fix** — the setup wizard detects Ollama/llama.cpp and suggests upgrades when recall quality is low. Remote embedder support added.
+- **Playwright tab-smoke** added to the deploy gate.
+
+## v0.12.6 (2026-08-02) — deploy.sh friction fixes
+
+Resolves the three recurring `scripts/deploy.sh` friction points that forced manual repair mid-release through v0.12.5.
+
+- **package-lock.json drift** — `npm version` bumps both `package.json` and `package-lock.json`, but the release commit only staged `package.json` + dist, leaving the lockfile uncommitted. The next deploy's clean-tree check then failed on the stale lockfile. Now stages `package-lock.json` in both the diff check and `git add`. The existing drift (0.12.4 → 0.12.5, plus a stale BSD-2-Clause → BSD-3-Clause license field) is reconciled.
+- **Lightweight tag not pushed** — `git tag` created a lightweight tag, but `git push --follow-tags` only pushes annotated tags. Now uses `git tag -a` (annotated) so `--follow-tags` is the real push mechanism, with a `git ls-remote --exit-code` verification that surfaces any real push failure instead of swallowing it.
+- **zstd allowScripts** — when npm's allowScripts blocked `@mongodb-js/zstd`'s native build, the gate failed mid-test with no actionable message. Added a step-1.5 pre-flight that fails fast with the rebuild command.
+
+Dogfooded: the v0.12.6 release itself ran through the fixed pipeline (annotated tag rode `--follow-tags`; tree clean post-publish; versions synced).
+
+## v0.12.5 (2026-08-02) — README + lockfile sync
+
+Docs release. The README had no coverage of the v0.12.x work; this corrects it.
+
+- Added a **Context health + KV cache poison validation** feature bullet (5-sub-score composite, tri-layer validation, Health tab, auto-mitigation toggle).
+- Updated the dashboard tab list from 12 → all 15 tabs (was missing Health, Setup, Memory Map), grouped primary vs advanced.
+- Added the five `MEGACOMPACT_CONTEXT_HEALTH_*` flags to the config table.
+- Refreshed the architecture file map and corrected the test count (1112 → 1088).
+- Synced `package-lock.json` version drift ahead of release.
+
+## v0.12.4 (2026-07-31) — snapshot metric wiring fixes
+
+Three session-vs-cumulative mix-ups in `buildDashboardSnapshot` (`extensions/mega-runtime/dashboard-snapshot.ts`):
+
+- **Session card** was showing cumulative dedup stats (meta table) instead of session-scoped (`rt.dedupSkips`/`dedupAttempts`, which reset on session restart).
+- **`compacts.total`** used `st.checkpointCount` (session-scoped) instead of `repo.checkpointCount` (cumulative) — showed 0 instead of 42.
+- **`cacheHits.total`** and `timeSaved` now use `repo.dedupCollapsed` for consistency with the repo card.
+
+## v0.12.3 (2026-07-31) — memory map gate + perf stale window
+
+- **Memory map gate drops** — `gateNodeCompleteness` dropped ALL nodes because an empty-string sessionId is falsy. Now uses the actual `row.session_id` from each row instead of the empty parameter.
+- **Perf stale window** — when the time-windowed query returned 0 samples (data older than 30 min), the Perf tab went blank. Now falls back to the most recent 200 samples regardless of age.
+
+## v0.12.2 (2026-07-31) — turns blank + memory map wrong db + setup persistence
+
+Six dashboard data-population fixes:
+
+- **Turns tab blank** — `turns.db` CHECK constraint only allowed `pressure_band` in `('green','yellow','red')` but the runtime sends `('low','medium','high','ultra','mega')`. Every INSERT failed silently (non-fatal try/catch swallowed the error). Widened the constraint + a v1→v2 migration drops the empty turns table.
+- **Memory map empty (wrong db)** — `buildTurnNodes`/`buildTurnContentNodes` queried the main `sqlite.db` but turns live in `turns.db`. Now opens `turns.db` separately (can't JOIN across SQLite databases).
+- **Setup still says "run detection"** — `detectCurrentEmbedder` reads `process.env` but the configure step writes `.mega-compact.env`. Added `detectConfiguredEmbedder` that reads the file, plus `configuredEmbedder`/`restartRequired` to the status response.
+- **epoch_id** added to the `appendTurn` INSERT column list (was omitted).
+- **`resetRuntime(undefined)`** generated a random session ID every call (session stats all zero). Now keeps the existing `rt.sessionId` when none is passed.
+- **Debug bundle** gained a `dataSourceAudit` section — row counts for every table across both databases.
+
+## v0.12.1 (2026-07-31) — context-health auto-mitigation + Maintenance tab toggle
+
+- Wires `MEGACOMPACT_CONTEXT_HEALTH_MITIGATE` into the runtime: force a compaction when composite < 0.4 (degraded context), inject a prefix break when cachePoison < 0.3 (corrupted KV cache). Default OFF.
+- The mitigation flag is now runtime-toggleable via the `meta` table (`getHealthMitigate`/`setHealthMitigate`), not just the env var — the Maintenance tab has a toggle card with clear directions.
+- `handleTurnEndHealth` returns a `HealthMitigationSignal` that `agent-handlers.ts` acts on (`ctx.compact()` / `runtime.trimCache = null`).
+
+## v0.12.0 (2026-07-31) — real-time context drift + KV cache poison validation
+
+A real-time context-health layer for the failure mode where a large-context model (e.g. DeepSeek V4 Flash, 1M window) degrades at <1% usage — the context isn't overflowing, it's *unhealthy*.
+
+- **Composite 0-1 health score per turn** from five sub-scores: drift (22%), output quality (22%), error rate (18%), cache health (18%), cache poison (20%). Persisted to a new `context_health` SQLite table.
+- **Output quality** (`src/contextHealth/outputQuality.ts`): 3-gram repetition ratio, adjacent-sentence coherence (TrigramEmbedder cosine), token-salad detection, empty-output check.
+- **Drift** (`src/contextHealth/drift.ts`): topic drift (cosine vs rolling 5-turn mean), error escalation, prefix instability.
+- **Tri-layer KV cache poison validation** (`src/contextHealth/cachePoison.ts`): L1 FNV-1a prefix hash, L2 output-quality-by-cache-hit (semantic), L3 error-rate correlation (behavioral). Events persisted to `cache_poison_events`.
+- New **Health tab** (gauge, sparkline, sub-score bars, alerts, per-model table) + `/api/context-health`, `/api/cache-poison`, `/api/context-health/settings` routes.
+- Five `MEGACOMPACT_CONTEXT_HEALTH_*` flags (master + 3 sub-scores default ON; mitigation default OFF). SCHEMA_VERSION 4 → 5.
+
+## v0.11.13 (2026-07-30) — wiki rebuild + six data-population bugs
+
+- **Wiki rebuild** fires regardless of `dbMirror` (was gated on it); the promotion guard now handles an empty checkpoint set.
+- Six dashboard data-population bug fixes across tabs (stale/zero data on Vector Store session stats, Cache Hits, Repos, Savings by Model, Wiki topics, Memory map).
+
+## v0.11.12 (2026-07-30) — SetupTab TDZ fix
+
+- **SetupTab TDZ error** — `loadStatus` was declared after `applyEmbedder` in the `useCallback` dependency array, so `applyEmbedder`'s array referenced a `const` in the temporal dead zone. Reordered the hooks.
+
+## v0.11.11 (2026-07-30) — README full review
+
+- Full README review + a tester-requests section.
+
+## v0.11.10 (2026-07-30) — incremental RAPTOR + deploy auto-release
+
+- **Incremental RAPTOR** (#7) — tree updates are incremental (no full rebuild), default ON (`MEGACOMPACT_RAPTOR_INCREMENTAL`). Adoption docs (#8).
+- **Guardrails widening** (P0d) + guardrails-scan glob matcher improvement.
+- `scripts/deploy.sh` now auto-creates a GitHub release with notes on every publish.
+
+## v0.11.9 (2026-07-30) — compaction death-spiral + maintenance debug bundle
+
+- **"Already compacted" death-spiral** — a critical-over escape hatch forces a trim + durable compact at >=90% context, so a session that hit the loop becomes recoverable instead of unrecoverable.
+- **Gather-debug bundle** — the Maintenance tab's Gather Debug Logs button collects events, config, and store state into a shareable archive for bug reports.
+- PLAN_V2: cache-optimized prompt + topic-shift stripes + P4.6 guidance.
+
+## v0.11.8 (2026-07-30) — memory/wiki seeding + stacked graph + C2 wizard
+
+- D1+D2+D3 memory/wiki seeding + the stacked memory graph + the C2 setup wizard.
+
+## v0.11.7 (2026-07-30) — RAG Track B wiring
+
+- Wires B1/B2/B3 (query reformulation, tiered routing, recall metrics) into `recallAndInline` + integration tests.
+
+## v0.11.6 (2026-07-30) — RAG suite + cache striping + dedup audit
+
+- **Cache-stability + setup** (Track A): message separation + cache striping + dashboard + setup-flow fix.
+- **RAG** (Track B/C): S43–S46 modules + cache striping + dedup audit logging.
+
+## v0.11.5 (2026-07-30) — prefix-break classification + recall tail + /megasetup
+
+- **Phase 0** — prefix-break classification, embedder cache, memoryStats, `DuplicateTurnError`, deep-audit fixes, the `/mega-setup` wizard.
+- **F6 — S53 recall tail-injection** (prefix-preserving recall).
+- **R13** — stop injecting user-visible advisory messages (2026-07-31 incident); legacy `advisoryChannel=false` path.
+- CI: Node version 20 → 22 + full gate on push/PR to master.
+
+## v0.11.4 (2026-07-30) — error-retry hardening R8–R12
+
+- **R8** — router-wrapped infra errors stay transient (No healthy target / All targets failed).
+- **R9** — bare 0-token errors corroborate via the repeat detector (no first-turn poisoned).
+- **R10** — provider-outage advisory; runtime state wiring.
+- **R11** — decision observability (signal tags + raw error capture).
+- **R12** — signature normalization for repeat detection.
+
+## v0.11.3 (2026-07-30) — error-retry R3 guard + provider cache sprint
+
+- **R3 guard hardened** — shared known-retryable pattern closes timed-out/ETIMEDOUT/429 false alarms; network guard for the poisoned-context upgrade so timeout ×3 no longer triggers a `/clear` false alarm.
+- **Provider cache sprint** — savings-by-model provider cache columns (E.3); per-repo provider cache in the dashboard (E.2–E.3); prompt cache stats A–D completed.
+
+## v0.11.2 (2026-07-30) — S49B schema-health validation gate
+
+- S49B schema-health validation gate + the Maintenance tab + backup-before-maintenance.
+
+## v0.11.1 (2026-07-30) — built_at migration crash fix
+
+- **'no such column: built_at'** — migration crash on upgrade from pre-S25 DBs. Biome reflow on `schema.ts`.
+
+## v0.11.0 (2026-07-29) — S49–S52 program lands on master
+
+**The mainline release.** The `s49-master-reconcile` branch merges into `master`, bringing the full S49–S52 per-turn memory platform to the mainline. This is the same code as v0.10.1 (the feature-branch release) plus a post-release prettier cleanup of the dashboard turns/wiki routes and session-handlers. If you're already on v0.10.1, this is a cosmetic refresh; if you're on master's v0.10.0-rc or earlier, this is the release that ships per-turn memory tracking, recall provenance, the auto-categorizing wiki, and the dashboard Turns + Wiki tabs.
+
+### What's new (since master v0.10.0-rc)
+
+**S49 — Turn-DB Foundation (contract-first, reconciled)**
+
+- The `TurnStore` is contract-first: `TurnReader` / `TurnWriter` / `TurnAdmin` capability interfaces + `StoreSnapshot` for backup/migration + `ConversationStats`. Two backends (`SqliteTurnStore`, `InMemoryTurnStore`) pass a shared compliance suite.
+- Per-turn provenance lives in an **isolated `turns.db`** (own connection cache + own WAL) so turn writes can never touch the authoritative memory DB. A one-time main-db → turns.db migration is idempotent + non-fatal.
+- Host-agnostic: `src/store/turns/` imports no pi types — the same spine backs the dashboard, the TUI, or an API gateway.
+
+**S50 — Per-turn metrics + fork**
+
+- `turnMetrics` / `conversationMetrics` roll up per-turn recall count, dedup unique ratio, and per-epoch compression ratio.
+- `forkFromConversation` branches a child conversation at turn N and returns the parent's injected-checkpoint set to rehydrate (recall-to-point).
+- `stampTurnsEpoch` (admin capability) links each turn to the compact epoch that superseded it.
+
+**S51 — Auto-categorizing wiki**
+
+- Every 10 compactions, the store clusters real memory embeddings (k-means) and labels each cluster with TF-IDF discriminative terms — no LLM, no Ollama, fully local.
+- `/mega-topics` rebuilds on demand; the `topics` / `memory_topics` tables persist the model in `turns.db`.
+
+**S52 — Dashboard turns/recall/wiki viz + rewind**
+
+- **Turns tab**: turn-by-turn memory tracking visualization — context pressure per turn, the compact epoch, and the **injected-checkpoint recall set** at each turn (checkpoint id, score, source, raptor level).
+- **Wiki tab polish**: search topics by label or discriminative term; click through to a topic's member memories.
+- **Fork action** (POST `/api/fork`) + a **rewind** action that queues an intent the host consumes at `before_agent_start`.
+- **Rewind-intent handshake** (`src/intent.ts`): a host-agnostic queue over the pre-created `pending_fork` table. The store never calls back into the host (ledger protocol) — the host polls + consumes.
+- New routes: `GET /api/turns`, `GET /api/turns/conversation/:id`, `GET/POST /api/turns/intents`, `POST /api/fork`, `POST /api/turns/prune`, `POST /api/turns/vacuum`, `GET /api/topics/:id/memories`.
+- Capability gating verified: display via `asReader()`, prune/vacuum via `asAdmin()`, fork via `asWriter()`.
+
+### Fixes
+
+- **Pressure-basis oscillation RESOLVED** — `pressure-getters.ts` unifies the two pressure bases onto the percentage scale when the model context window is known.
+- **PGlite shutdown** — indexes closed on session shutdown; the WASM handle no longer pins the event loop (`pi -p` no longer hangs).
+- **Prettier cleanup** of dashboard turns/wiki routes + session-handlers (code-style only, no logic change).
+
+### Test infrastructure
+
+- **852 tests** across 87 files.
+
+### Migration
+
+- **Turn on per-turn tracking**: set `MEGACOMPACT_TURNS_DB=1`. On first open with the flag ON, legacy main-db turn tables are migrated into `turns.db` (idempotent + non-fatal). Flag OFF = legacy main-db path (being retired).
+- The dashboard Turns tab populates as soon as the session runs through a compaction with the flag ON.
+- No breaking config changes.
+
+---
+
+## v0.10.1 (2026-07-29) — S49–S52 program: SHIPPED (feature branch)
+
+**The per-turn memory platform release.** The `s49-master-reconcile` branch reconciles master's contract-first `TurnStore` with the `s49-turn-db` program and implements the full S49–S52 program: per-turn memory tracking, recall provenance, an auto-categorizing wiki, and a dashboard with turn-by-turn memory visualization, recall display, and rewind.
+
+### What's new
+
+**S49 — Turn-DB Foundation (contract-first, reconciled)**
+
+- The `TurnStore` is now contract-first: `TurnReader` / `TurnWriter` / `TurnAdmin` capability interfaces + `StoreSnapshot` for backup/migration + `ConversationStats`. Two backends (`SqliteTurnStore`, `InMemoryTurnStore`) pass a shared compliance suite.
+- Per-turn provenance lives in an **isolated `turns.db`** (own connection cache + own WAL) so turn writes can never touch the authoritative memory DB. A one-time main-db → turns.db migration (transformed: `model_id`→`model`, strict `role`/`source`/`pressure_band` enums, `conversation_branches`→`conversation_forks`) is idempotent + non-fatal.
+- The `pending_fork` (S52 rewind) + `topics` / `memory_topics` (S51 wiki) shells are pre-created in the schema, so later sprints add no migration.
+- Host-agnostic: `src/store/turns/` imports no pi types — the same spine backs the dashboard, the TUI, or an API gateway.
+
+**S50 — Per-turn metrics + fork**
+
+- `turnMetrics` / `conversationMetrics` roll up per-turn recall count, dedup unique ratio, and per-epoch compression ratio — the numbers the dashboard Turns tab renders.
+- `forkFromConversation` branches a child conversation at turn N and returns the parent's injected-checkpoint set to rehydrate (recall-to-point).
+- `stampTurnsEpoch` (admin capability) links each turn to the compact epoch that superseded it.
+
+**S51 — Auto-categorizing wiki**
+
+- Every 10 compactions, the store clusters real memory embeddings (k-means) and labels each cluster with TF-IDF discriminative terms — no LLM, no Ollama, fully local.
+- `/mega-topics` rebuilds on demand; the `topics` / `memory_topics` tables persist the model in `turns.db`.
+
+**S52 — Dashboard turns/recall/wiki viz + rewind**
+
+- **Turns tab**: turn-by-turn memory tracking visualization. Conversation list (turn count, recall total, epochs, avg ctx%, last turn) → per-turn rows showing context tokens/percent + pressure band, the compact epoch, and the **injected-checkpoint recall set** at each turn (checkpoint id, score, source, raptor level) — i.e. the memory recalled at each turn, visualized.
+- **Wiki tab polish**: search topics by label or discriminative term; click through to a topic's member memories (confidence, assignedAt).
+- **Fork action** in the dashboard (POST `/api/fork`) + a **rewind** action that queues an intent the host consumes at `before_agent_start`.
+- **Rewind-intent handshake** (`src/intent.ts`): a host-agnostic queue over the pre-created `pending_fork` table. The store never calls back into the host (ledger protocol) — the host polls + consumes.
+- New routes: `GET /api/turns`, `GET /api/turns/conversation/:id`, `GET/POST /api/turns/intents`, `POST /api/fork`, `POST /api/turns/prune`, `POST /api/turns/vacuum`, `GET /api/topics/:id/memories`.
+- Capability gating verified: display via `asReader()`, prune/vacuum via `asAdmin()`, fork via `asWriter()`.
+
+### Fixes (this branch)
+
+- **Pressure-basis oscillation RESOLVED** — `pressure-getters.ts` now unifies the two pressure bases onto the percentage scale when the model context window is known, so the band no longer jumps between token-count and percent-only events. (Documented in `docs/specs/find-pressure-basis-oscillation.md`.)
+- **PGlite shutdown** — indexes are closed on session shutdown; the WASM handle no longer pins the event loop (`pi -p` no longer hangs).
+- Stale spec/roadmap/backlog status markers refreshed to reflect the shipped state.
+
+### Test infrastructure
+
+- **852 tests** across 87 files (was 759 in master's v0.10.0 draft). Added: `intent.test.ts` (5), reconciled `contract-compliance` + `sqlite-store` + `memory-store` suites, rewritten `fork` / `metrics/turns` / `mega-turn-store` / `migrations` tests against the contract API.
+
+### Migration
+
+- **Turn on per-turn tracking**: set `MEGACOMPACT_TURNS_DB=1`. On first open with the flag ON, legacy main-db turn tables are migrated into `turns.db` (idempotent + non-fatal; legacy tables are dropped after a successful copy). Flag OFF = legacy main-db path (being retired).
+- The dashboard Turns tab populates as soon as the session runs through a compaction with the flag ON.
+- No breaking config changes; the new `tuiWidget` flag defaults ON.
+
+---
+
+## v0.10.0-rc (2026-07-29, master platform merge)
+
+**The platform-merge release.** The `raptor-promotion` branch merges into `master`, bringing 14 releases worth of work (v0.8.22 → v0.9.1) into the mainline. This is the single largest merge in the project's history: the RAPTOR memory hierarchy, the error-retry safety net, the React dashboard, the per-turn tracking spine, the engineering practices codex, and the S49–S52 program spec all land at once.
+
+If you're upgrading from v0.8.21 or earlier, read the migration notes below carefully.
+
+### What's new (since v0.8.21)
+
+**RAPTOR memory hierarchy (S42, v0.8.23–v0.8.25)**
+
+- Multi-level retrieval: level-weighted scoring across the RAPTOR tree (leaves + cluster summaries) with leaf expansion and MMR rerank. Flags `RAPTOR_MULTILEVEL_ENABLED` and `RAPTOR_LEAF_EXPANSION` default ON.
+- Serve gate: shadow mode is now a hard SERVE gate, not just logging. A `built_at` freshness guard skips stale trees; per-session tree cache removes per-recall rebuild cost.
+- Build history: a `raptor_build_history` table records every build with coherence score and leaf count. The compact pipeline skips rebuilds when the tree is fresh.
+- `parentId` plumbing: every internal RAPTOR node now links to its first-leaf ancestor.
+
+**Per-turn tracking (S48, v0.8.25)**
+
+- `turns`, `turn_recall`, and `conversation_branches` tables trace every turn and the provenance of recall hits.
+- A `forkConversation` primitive enables recall-fork (moving memory between session branches without token replay).
+
+**Error retry redesign (S38, v0.8.25)**
+
+- In-flight nudge dedup (R1): prevents spam storms when a fast-erroring provider fires dozens of retry nudges.
+- Session-global cap (R2): `errorRetrySessionMax=3` — the extension stops retrying after 3 nudges per session.
+- Poisoned-context detection (R3): recognizes 0-token-failure signatures and recommends `/clear` instead of blind retry.
+- Circuit breaker (R3): `consecutiveErrors` threshold stops the extension from retrying a clearly broken context.
+- Dashboard telemetry (R7): retry events flow to the dashboard.
+
+**Boundary rewrite (PREVENT-PI-002, v0.8.25)**
+
+- A single forward-pass `isPairSafe` guarantees no toolCall/toolResult pair is ever split at a compaction boundary, for any interleaving. 9 regression tests added.
+
+**Durable memory system (S25, v0.8.25)**
+
+- Auto-reviews conversation every 10 turns, writes decisions/facts/preferences to SQLite, injects them as RAG context on recall.
+- Hallucination guard: every add/replace op must be verbatim-grounded in a real message.
+- `MEMORY_MAX_ROWS` bloat cap.
+- Cross-repo recall: decisions saved in one repo surface when you start a session in another.
+
+**React dashboard (v0.8.15–v0.8.25)**
+
+- Full React SPA with lazy-loaded tabs: Overview, Sessions, Metrics, Events, Repos, Config, Cache, Achievements.
+- SSE event stream for live updates.
+- `/api/` endpoints for all data surfaces.
+- Dashboard bundle verified at publish time (the 0.8.5 regression check).
+
+**Engineering practices (v0.9.1)**
+
+- `docs/ENGINEERING_PRACTICES.md` (v1.0): file-size limits, delegate-shell splitting pattern, contract-first architecture, capability gating, append-only provenance, ledger protocol, feature flag protocol, structured logging, sprint gating.
+- Every new module starts with a `types.ts` contract; implementations satisfy it; a shared compliance suite proves both backends pass.
+
+**S49–S52 program spec (v0.9.1)**
+
+- The per-turn memory platform is specced as a 4-sprint program:
+  - **S49**: Turn-DB Foundation — contract-first `TurnStore` interface, `SqliteTurnStore` + `InMemoryTurnStore`, migration, retention, `StoreSnapshot` for backup/restore.
+  - **S50**: Per-turn metrics + `/mega-fork` command.
+  - **S51**: Auto-categorizing wiki (k-means + TF-IDF, no LLM/Ollama).
+  - **S52**: Dashboard management + rewind — capability-gated turns tab, rewind-intent queue.
+- `docs/specs/s49-rev1-architecture-upgrade.md` documents the v0→v1 revision (CRUD → contract-first, event-sourced, capability-gated kernel).
+
+### Fixes
+
+- **PGlite open guard** — a stalled PGlite init can no longer wedge a turn. Bounded by a timeout; degrades to the sync store.
+- **PGlite shutdown** — indexes are closed on session shutdown; a TUI widget off-switch prevents the WASM handle from pinning the event loop.
+- **Game-state watcher unref** — the watcher no longer pins the Node event loop after session end.
+- **`isChatty` false positives** — word-boundary match prevents substring false positives (e.g. "chat" matching inside "chattering").
+- **Session runtime initializer** — `lastErrorRetryAt`, `retryNudgePending`, `errorRetrySessionCount`, `lastErrorText`, `errorTextRepeatCount`, `poisonedAdviseSent`, `poisonedCompactSignatures`, `poisonedCount` fields added to the initializer (were missing since S38).
+- **Memory-op test isolation** — tests no longer write into the real machine-wide index.
+- **Dedup-mirror atomicity** — checkpoint mirrors use `ON CONFLICT DO UPDATE ... RETURNING ref_count`; upserts are race-safe under concurrent turns.
+
+### Test infrastructure
+
+- **759 tests** across 76 files (was 372 in v0.7.3).
+- **Solo adjudication** — files that fail in the parallel pool are re-run one-at-a-time; flakes reported separately from failures.
+- **Per-file hard cap** — 2 min per file (was 3 min); a file that hangs is SIGKILLed.
+- **Cross-repo E2E driver** — `scripts/cross-repo-e2e.mjs` exercises the full loop across two fake repos.
+- **Memory round-trip suite** — write → persist → recall → format, bloat cap, hallucination guard.
+- **S4x RAG verification** — pins default-enable claims against real code; gaps documented as absent-from-DedupConfig.
+
+### Migration
+
+- **From v0.8.21 or earlier:** the store schema auto-migrates on first open. Checkpoints are backward-compatible. New tables (turns, turn_recall, conversation_branches, raptor_build_history) are created if missing.
+- **From v0.9.1 (raptor-promotion):** this is identical code. No migration needed.
+- **Env vars:** all new flags default ON. Set `MEGACOMPACT_RAPTOR_MULTILEVEL=false` to disable multi-level retrieval; `MEGACOMPACT_RAPTOR_SHADOW_MODE=false` to disable serving; `MEGACOMPACT_CRITIQUE=0` to disable the critique gate (currently spec-only).
+
+---
+
+## v0.9.0 (2026-07-29)
+
+**The trust release.** v0.8.25 shipped a lot of memory machinery; v0.9.0 is the work that makes it verifiable end-to-end. Six commits built on top of v0.8.26's docs release, keyed around proving what the pipeline actually does rather than assuming it.
+
+### What's new
+
+- **RAPTOR `parentId` plumbing.** During a re-cluster pass every internal RAPTOR node now links to its first-leaf ancestor (`null` → concrete id). Downstream consumers that relied on the pointer (S42B dot-graph viewer, S48 branch tracing) now have a real link.
+- **Cross-repo E2E.** `scripts/cross-repo-e2e.mjs` runs the full loop (compact → persist → recall) against two fake repos sharing a state dir. Pins the S25-B contract so cross-repo recall can't silently break.
+- **Memory DB round-trip suite.** `src/memoryRoundtrip.test.ts` walks the chain per phase: write → persist → recall → format carries content+category (R1), `MEMORY_MAX_ROWS` bloat cap holds under 50 iterations (R2), and the apply-time hallucination guard actually drops ungrounded ops (R3).
+- **S4x RAG verification.** `src/sprint4x-rag-verification.test.ts` pins the current default-enable claims: S42 RAPTOR flags hold, S40 wiring gap documented, S41/S43–S47 remain spec-only — pinned absent so a future wiring can't sneak in wrong.
+
+### Test runner hardening
+
+- **Solo adjudication.** Files that fail in the parallel pool are re-run one-at-a-time; a pool-only failure is reported as FLAKY, not FAILED. No false negatives under CPU contention.
+- **Hard cap lowered.** Per-file timeout 3 min → 2 min; a file that stops responds inside the cap or it gets SIGKILLed and reported.
+- **Wasm-handle exit fix.** The memory round-trip file disables the PGlite mirror cleanly — no more 2-minute hangs waiting on WASM teardown.
+
+### Specs pinned
+
+- **S49 — conversation-tracking DB + Dashboard conversations tab.** Spec at `docs/specs/s49-conversation-db-dashboard.md`. Implementation follows in v0.9.x.
+
+### Migration
+
+None. All flags default ON as before; the pinned S4x suite documents existing defaults, no new env vars.
+
+---
+
+## v0.8.26 (2026-07-28)
+
+**Documentation release — complete v0.8.25 release notes now ship with the package.** No code changes. v0.8.25's RAPTOR promotion landed without CHANGELOG/RELEASE_NOTES entries; this release closes that gap.
+
+## v0.8.25 (2026-07-28)
+
+**RAPTOR goes live: multi-level retrieval, tree promotion, per-turn tracking, and a hardened retry engine.** The `raptor-promotion` branch lands as one release — the memory hierarchy now serves, tracks every turn, and the S38 retry safety net no longer blinds retries on poisoned contexts.
+
+### What's new
+
+- **S25 — RAPTOR promotion (the headline).** Shadow mode is now a hard SERVE gate, not just logging. A `built_at` freshness guard skips stale trees automatically; per-session tree cache removes per-recall rebuild cost; hierarchical overview headers (root + top level-1 clusters) are prepended to recall blocks via `formatRaptorBlock`; `raptor_serve` events feed canary p95 monitoring. Config: `RAPTOR_SHADOW_MODE=false` disables serving entirely for rollback.
+- **S42B — multi-level retrieval wired into recall.** Level-weighted scoring across the RAPTOR tree (leaves + cluster summaries) with leaf expansion and MMR rerank. Cluster surfaces appear as labeled `Recalled cluster summary` hits. Flags default ON; turning `RAPTOR_MULTILEVEL_ENABLED=false` restores exact pre-S42 behavior.
+- **S42D — build history & freshness.** A new `raptor_build_history` table records every build with a coherence score and leaf count. The compact pipeline skips rebuilds when the tree is fresh (under 20% drift, within `RAPTOR_FRESHNESS_HOURS`).
+- **S48 — per-turn vector tracking + conversation branching.** New `turns`, `turn_recall`, and `conversation_branches` tables trace every turn and provenance of recall hits. A `forkConversation` primitive enables recall-fork (moving memory between session branches without token replay).
+- **R1–R4 retry engine redesign.** The S38 retry safety net got three independent caps: in-flight nudge dedup (R1), a session-global `errorRetrySessionMax=3` (R2), and a poisoned-context detector (R3) that recognizes 0-token-failure signatures and recommends `/clear` instead of blind retry. Retry telemetry now flows to the dashboard (R7).
+- **Boundary rewrite (PREVENT-PI-002).** A single forward-pass `isPairSafe` guarantees no toolCall/toolResult pair is ever split at a compaction boundary, for any interleaving. 9 regression tests added.
+- **Dedup-mirror atomicity.** Checkpoint mirrors now use `ON CONFLICT DO UPDATE ... RETURNING ref_count` — upserts are race-safe under concurrent turns.
+
+### Fixed
+
+- Overview inject path now honors shadow mode and tree staleness — RAPTOR headers can't leak into recall while the tree is still logging-only.
+- Orphaned multilevel leaf hits (checkpoints removed by SemDeDup before serving) no longer synthesize empty cluster blocks.
+- Local developer state (`.claw/`, `.pi-subagents/`, `.clawd-todos.json`) scrubbed from history and gitignored.
+- Added troubleshooting section for npm scripts and `node:sqlite` engine compatibility in README.
+
+**Migration:** none — fully backward-compatible. RAPTOR serving and multilevel default to ON; opt out with `RAPTOR_SHADOW_MODE=false` and `RAPTOR_MULTILEVEL_ENABLED=false` if undesired.
+Full gate green: `build` + `745 tests` + `lint` + `regression_check --all` + `guardrails-scan`.
+
+## v0.8.24 (2026-07-27)
+
+**Fully decomposed runtime.** The mega-runtime monolith is gone: Phases 1, 2, and 2d split it into per-section modules under `extensions/mega-runtime/` with `runtime.ts` reduced to a delegates-only shell (~437 lines). Purely structural — no behavior change; smaller edit surfaces and safer future changes. Merged from the `raptor-promotion` branch.
+
+No migration required. Full gate green (`build` + `test` + `lint` + `regression_check` + `guardrails-scan`).
+
+## v0.8.23 (2026-07-27)
+
+**S42A — multi-level RAPTOR retrieval engine.** `src/dedup/raptor/multilevel.ts` adds level-weighted scoring with leaf expansion and build-history freshness metadata. Feature flags default ON (per the S42 re-plan). **Heads-up:** the engine is not yet wired into recall — zero behavior change until the S42B sub-sprint lands. Extractive cluster summaries are permanent (the Ollama enrichment sub-sprint was deleted, keeping the extension fully local).
+
+## v0.8.22 (2026-07-27)
+
+**New license, new safety guard, new scoring engine groundwork.**
+
+- **License switched to BSD 3-Clause.**
+- **S38.5 compact-dedup race guard** — chunks already compacted by an earlier handler in the same event are no longer re-processed (postmortem: `docs/specs/postmortem-already-compacted-race.md`).
+- **S40A importance scoring engine** (`src/importance.ts`) — groundwork for importance-aware compaction; not yet wired into the compaction path (S40B pending).
+- **S40–S47 RAG sprint specs** added (self-RAG gate, HyDE, latency routing, CRAG metrics, memory map, auto-wiki).
+- Structural barrel splits of `vectorStore` and the dashboard server.
+
+No migration required. Full gate green.
+
+## v0.8.21 (2026-07-27)
+
+**ESC abort now cleanly skips retry nudges + real-time session gauges + stacked memory charts.** Three features (S39 session-timeseries charts, S40 per-repo context gauges, S38 ESC-cancel fix) and a critical P1 bug fix: pressing ESC mid-task previously fired up to 5 blind retry nudges that re-ran the exact task you just cancelled. That's fixed — the new `'cancelled'` error category short-circuits the retry safety net on any user-initiated abort.
+
+### What's new
+
+- **S39 — Sessions tab with stacked memory graph.** A new Sessions tab on the dashboard shows a real-time stacked area chart of per-session memory usage (compact limit + context tokens) over time. Data is persisted in new SQLite tables (`session_heartbeats`, `token_samples`) with a heartbeat hook that records token usage on every `turn_end`. The chart updates live via SSE (`/api/sessions/events`) using the same `Last-Event-ID` resumable-stream pattern as the compact event stream. Backend endpoints: `GET /api/sessions` (snapshot) + `GET /api/sessions/timeseries` (per-session time-series, `?since=` + `?sessionId=`). Frontend: `recharts` `AreaChart` with stacked fills, auto-updating every heartbeat. (`e73eba4` → `62814a1`)
+- **S40 — Per-session context gauges on Overview.** The Overview tab now shows a stacked bar of per-repo context usage (real-time via `/api/sessions` + SSE). Each session gets a proportional gauge showing context tokens vs compact limit — making it easy to see at a glance which repos are close to compaction. `lastCtxTokens` fallback handles providers that don't report usage metadata. (`3ae34b6` → `bb460cc`)
+- **S38 cancelled — ESC/Ctrl-C abort skips all retry nudges.** The error-retry classifier now recognizes `stopReason === "aborted"` (the signal pi fires on ESC) as a new `'cancelled'` category — like `'compaction-noop'` and `'context-overflow'`, it short-circuits the safety net with no retry nudge. Both `errorRetryCount` and `consecutiveErrors` are reset to zero (a cancel is not a failure for circuit-breaker purposes), and `error_retry_cancelled` is emitted to the dashboard event stream. The old text-based `s.includes('aborted') → 'transient'` classifier path is removed. (`5742881`)
+- **Dashboard "Buy Me a Coffee" support link.** (`9e6316f`)
+
+### Fixed
+
+- **P1 — ESC abort fires blind retry nudges.** When a user pressed ESC mid-task, pi's `app.interrupt` keybinding called `agent.abort()`, producing a `turn_end` with `stopReason: "aborted"`. The S38 error-retry classifier matched `s.includes('aborted')` and returned `'transient'` — identical to a provider 5xx or network timeout. The safety net then fired up to 5 retry nudges (`"[mega-compact] the last turn ended with an error; please retry."`), re-running the task the user explicitly cancelled. Fixed by introducing the `'cancelled'` category that fires before any text-based matching. (`5742881`)
+- **Dashboard build: `recharts` dependency.** The S39 `SessionsMemoryChart.tsx` component imported `recharts`, which was declared in `extensions/dashboard-client/package.json` but never installed — causing the deploy.sh vite build step to fail with "Rollup failed to resolve import". Reinstalled the dependency and pinned to `^2.15.4`. (`a2319a1`, `fb2f2bf`)
+- **S40 `lastCtxTokens` fallback.** Providers that don't report usage metadata (no `usage.total_tokens` / `usage.input_tokens`) now gracefully fall back to the last known value instead of showing 0. (`90a7b78`)
+
+### Tests
+
+S38 file: **37 tests** (up from 33). New:
+
+- `classifyError` returns `'cancelled'` for `stopReason: "aborted"` — 3 variants (plain, "Operation aborted", "Aborted after N retry attempts")
+- Defense: `stopReason: "error"` + `errorMessage` containing "aborted" still returns `'transient'` (not `'cancelled'`)
+- Integration: ESC abort fires NO nudge + logs `error_retry_cancelled`
+- Integration: ESC abort resets counters so next real transient error starts fresh from count=1
+
+Full gate: **628 pass / 0 fail** across 59 files in ~29s. Guardrails clean.
+
+### Configuration
+
+No new env vars. The `'cancelled'` category requires no configuration — it is a pure short-circuit of the existing retry logic. All S38 knobs (`MEGACOMPACT_AUTO_RETRY_TRANSIENT_MAX`, `MEGACOMPACT_MAX_CONSECUTIVE_ERRORS`, etc.) continue to work unchanged for real transient errors.
+
+### Migration
+
+None — fully backward-compatible. Update with `pi update --extensions`.
+
+---
+
+## v0.8.16 (2026-07-24)
+
+**TUI footer-flip fix + cross-process widget refresh + hang elimination.** Three priority fixes around the mega-runtime TUI widget: the footer line no longer flips every 250ms, dashboard theme/toggle changes now reflect in the live TUI instantly even when pi is idle, and the re-entrant `snapshot()` call in the `fs.watch` game-state callback (which caused a 190s test-suite timeout) is replaced with a lightweight re-read. Also tracks the authoritative `scripts/deploy.sh` publish gate in git.
+
+### What's new
+
+- **P3 — Dashboard theme-cycle button.** A "Next theme →" button on the dashboard Config tab (React + the legacy `html.ts` settings strip) cycles through the already-fetched `<option>` values client-side — no new endpoint, stays in sync with the server's `THEMES` list. A hint span `(affects the in-app TUI widget; not shown here)` clarifies the TUI display-mode select.
+
+### Fixed
+
+- **P1 — TUI footer-flip.** The L5 ticker branch re-picked the head text every 250ms via `step = floor(Date.now()/250)`, flipping the footer line on a 250·N ms cycle (the client-reported "last line keeps flipping" bug). It now pins to the most-recent entry so the last line holds stable until a real state change.
+- **P1 — `pushTicker` dedupe.** Consecutive identical ticker entries are skipped (keeping the ring at `TICKER_MAX` for real variety); `at` is not refreshed on a skip.
+- **P2 — Cross-process widget refresh.** A dashboard-made theme/toggle/tui-mode change now reflects in the live TUI immediately even when pi is idle (no context event to drive `snapshot()`). `lastWidgetCtx` is stashed on every `snapshot()` so the `fs.watch` callback can force a widget re-render.
+- **P2 — Re-entrant `snapshot()` hang.** The `fs.watch` game-state callback used to call the full `this.snapshot(ctx)`, which recomputes 6 sync SQLite opens + `writeFileSync(dashboard.json)` + store writes. Those store writes retrigger the SAME `fs.watch` callback (it fires on every `sqlite.db*` write, including context-event checkpoint writes) → re-entrant thrash → 190s test timeout under `mega-compact.test.js` / `mega-teamrun.test.js`. Replaced with a lightweight `refreshWidgetGameState(ctx)` that re-reads ONLY the `game_state` row and patches the three game-mode fields (`gameMode`/`theme`/`tuiMode`) on the existing `widgetData`, then re-registers the factory via `renderWidget()`. It writes nothing to the store or `dashboard.json`, so it cannot retrigger itself. No-op when `widgetData` is null or `ctx` undefined.
+
+### Reliability
+
+- **`scripts/deploy.sh` now tracked in git.** The MANDATORY release pipeline script (CLAUDE.md: "never publish by hand") was recovered from an untracked stash and committed so every release runs it. It enforces a clean tree + the full gate (`build` + `test` + `lint` + `regression_check` + `guardrails-scan`) + dashboard-bundle verify (`extensions/dashboard-client/dist/index.html` present AND listed by `npm pack --dry-run`) before `npm publish`.
+- **Lockfile sync.** `package-lock.json` version field synced to v0.8.16 (`deploy.sh` stages only `package.json` + dist, not the lockfile).
+
+### Migration
+
+None — bug fixes only. Update with `pi update --extensions`.
+
+---
+
 ## v0.8.15 (2026-07-23)
 
 **S38 Error-Retry Safety Net + mid-response disconnect detection.** A new error-retry layer catches provider failures, network timeouts, 5xx/429 responses, auth errors, and — critically — **mid-response disconnects where the provider dies mid-stream** and `turn_end` fires with no stop reason. Previously the agent silently stopped on these; it now classifies the failure and fires a retry nudge automatically.

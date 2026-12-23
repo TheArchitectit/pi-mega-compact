@@ -12,9 +12,26 @@
  * infrequent idempotent upserts (ON CONFLICT). Fully local (PREVENT-PI-004).
  */
 import { DatabaseSync } from "node:sqlite";
-import { existsSync, mkdirSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
+import { existsSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
+
+// Back-compat re-exports: session heartbeat + timeseries helpers moved to
+// global-sessions.ts (file-size split). Existing imports from this module
+// keep resolving; behavior is unchanged.
+export {
+  recordSessionHeartbeat,
+  appendTokenSample,
+  pruneStaleSessions,
+  pruneTokenSamples,
+  readActiveSessions,
+  readSessionTimeseries,
+  clearSessionHeartbeat,
+  type ActiveSessionRow,
+  type TokenSamplePoint,
+  type SessionSeries,
+  type SessionTimeseriesResult,
+} from "./global-sessions.js";
 
 /** Resolve the machine-wide index directory (env-overridable). */
 export function getIndexDir(): string {
@@ -70,6 +87,31 @@ export function openIndexStore(indexDir: string = getIndexDir()): DatabaseSync {
       PRIMARY KEY (checkpoint_id, session_id)
     );
     CREATE INDEX IF NOT EXISTS idx_injected_global_cid ON injected_global(checkpoint_id);
+    -- S39: machine-wide session heartbeats + token time-series for the live
+    -- multi-pi stacked-memory graph. One row per (pid, session_id), updated
+    -- on every material snapshot() change (NOT on idle/context-repeat events).
+    -- Written by every pi process; read by the dashboard server. WAL-safe.
+    -- PRAMETERIZED queries (PREVENT-002); local node:sqlite (PREVENT-PI-004).
+    CREATE TABLE IF NOT EXISTS session_heartbeats (
+      pid          INTEGER NOT NULL,
+      session_id   TEXT NOT NULL,
+      repo_root    TEXT,
+      state_dir    TEXT,
+      ctx_window   INTEGER DEFAULT 0,
+      last_seen    INTEGER NOT NULL,
+      PRIMARY KEY (pid, session_id)
+    );
+    CREATE TABLE IF NOT EXISTS token_samples (
+      id           INTEGER PRIMARY KEY AUTOINCREMENT,
+      session_id   TEXT NOT NULL,
+      repo_root    TEXT,
+      tokens       INTEGER NOT NULL,
+      percent      REAL NOT NULL,
+      ctx_window   INTEGER DEFAULT 0,
+      ts           INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_token_samples_ts ON token_samples(ts);
+    CREATE INDEX IF NOT EXISTS idx_token_samples_sid_ts ON token_samples(session_id, ts);
   `);
   indexCache = iddb;
   indexCacheDir = indexDir;
@@ -303,3 +345,4 @@ export function countInjectedGlobal(indexDir: string = getIndexDir()): number {
   const row = db.prepare("SELECT COUNT(*) AS n FROM injected_global").get() as { n: number } | undefined;
   return row?.n ?? 0;
 }
+
