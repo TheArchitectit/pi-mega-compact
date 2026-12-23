@@ -24,7 +24,7 @@ export interface ClusterSummary {
 function ollamaEndpoint(): { url: string; model: string } | null {
   const model = process.env.MEGACOMPACT_RAPTOR_MODEL;
   if (!model) return null;
-  const base = process.env.MEGACOMPACT_RAPTOR_URL ?? "http://127.0.0.1:11434";
+  const base = process.env.MEGACOMPACT_RAPTOR_URL ?? "http://127.0.0.1:11434"; // guardrails-allow PREVENT-PI-004: loopback-only Ollama endpoint for local RAPTOR summarization
   // Guard: only loopback is permitted (remote Ollama would violate PREVENT-PI-004).
   if (!/^https?:\/\/(localhost|127\.0\.0\.1)([:/]|$)/.test(base)) {
     throw new Error(
@@ -76,6 +76,7 @@ function ollamaSummarize(messages: EngineMessage[], ollama: { url: string; model
   `;
   const res = spawnSync(process.execPath, ["-e", WORKER], {
     encoding: "utf8",
+    timeout: 30_000,
     env: { ...process.env, R_URL: ollama.url, R_MODEL: ollama.model, R_PROMPT: prompt },
   });
   let parsed: { ok: boolean; text?: string; error?: string } = { ok: false, error: "no response" };

@@ -40,6 +40,8 @@ export interface VectorIndexHit {
   score: number;
 }
 
+import { withOpenTimeout } from "./pgOpenGuard.js";
+
 let db: PGliteInstance | undefined;
 let initPromise: Promise<PGliteInstance | undefined> | undefined;
 let disabled = false;
@@ -131,12 +133,19 @@ async function openPgLite(
     if (!mod) return undefined;
     const dir = indexDir();
     mkdirSync(dir, { recursive: true });
-    const pg = await new mod.PGlite({
-      dataDir: dir,
-      extensions: { vector: mod.vector },
-    });
-    await pg.exec("CREATE EXTENSION IF NOT EXISTS vector;");
-    await pg.exec(`
+    // Bounded open: PGlite is single-writer over a shared dataDir, so a second
+    // pi process on the same dir can block here forever. Without the ceiling the
+    // never-settling promise gets cached in initPromise and every later caller
+    // awaits it — which is how a stalled index wedged a whole pi turn.
+    let openTimedOut = false;
+    const pg = await withOpenTimeout(
+      (async () => {
+        const inst = await new mod.PGlite({
+          dataDir: dir,
+          extensions: { vector: mod.vector },
+        });
+        await inst.exec("CREATE EXTENSION IF NOT EXISTS vector;");
+        await inst.exec(`
       CREATE TABLE IF NOT EXISTS vector_index (
         repo_id       TEXT NOT NULL,
         session_id    TEXT NOT NULL,
@@ -145,10 +154,27 @@ async function openPgLite(
         PRIMARY KEY (repo_id, session_id, checkpoint_id)
       );
     `);
-    // HNSW index over cosine distance for fast NN. Created idempotently.
-    await pg.exec(
-      "CREATE INDEX IF NOT EXISTS vector_index_hnsw ON vector_index USING hnsw (embedding vector_cosine_ops);",
+        // HNSW index over cosine distance for fast NN. Created idempotently.
+        await inst.exec(
+          "CREATE INDEX IF NOT EXISTS vector_index_hnsw ON vector_index USING hnsw (embedding vector_cosine_ops);",
+        );
+        return inst;
+      })(),
+      (reason) => {
+        openTimedOut = true;
+        logWarn(`init ${reason}`);
+      },
     );
+    if (!pg) {
+      if (openTimedOut) {
+        // Don't leave the dead open cached, and don't retry on the next call —
+        // a contended dataDir would just burn another full timeout per caller.
+        // Same terminal state as any other init failure: fall back to the scan.
+        initPromise = undefined;
+        disabled = true;
+      }
+      return undefined;
+    }
     db = pg;
     return pg;
   } catch (err) {
@@ -204,13 +230,21 @@ export async function upsertEmbedding(
     const pg = await initVectorIndex();
     if (!pg) return;
     const lit = toVectorLiteral(embedding);
-    await pg.query(
-      `INSERT INTO vector_index (repo_id, session_id, checkpoint_id, embedding)
-       VALUES ($1, $2, $3, $4::vector)
-       ON CONFLICT (repo_id, session_id, checkpoint_id)
-       DO UPDATE SET embedding = EXCLUDED.embedding;`,
-      [repoId, sessionId, checkpointId, lit],
+    const upserted = await withOpenTimeout(
+      pg.query(
+        `INSERT INTO vector_index (repo_id, session_id, checkpoint_id, embedding)
+         VALUES ($1, $2, $3, $4::vector)
+         ON CONFLICT (repo_id, session_id, checkpoint_id)
+         DO UPDATE SET embedding = EXCLUDED.embedding;`,
+        [repoId, sessionId, checkpointId, lit],
+      ),
+      (reason) => {
+        disabled = true;
+        logWarn(`upsert query timed out after ${queryTimeoutMs()}ms: ${reason}`);
+      },
+      queryTimeoutMs(),
     );
+    if (upserted === undefined) return; // timed out — non-fatal
   } catch (err) {
     disabled = true;
     logWarn(`upsert failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -248,7 +282,15 @@ export async function searchAsync(
       params.push(repoId);
     }
     sql += " ORDER BY embedding <=> $1::vector LIMIT $2";
-    const res = await pg.query(sql, params);
+    const res = await withOpenTimeout(
+      pg.query(sql, params),
+      (reason) => {
+        disabled = true;
+        logWarn(`search query timed out after ${queryTimeoutMs()}ms: ${reason}`);
+      },
+      queryTimeoutMs(),
+    );
+    if (!res) return []; // query timed out — degrade to empty (non-fatal)
     return res.rows.map((r: any) => ({
       repoId: r.repo_id as string,
       sessionId: r.session_id as string,
@@ -262,13 +304,57 @@ export async function searchAsync(
   }
 }
 
+/** Default cap for the WASM close (PGlite can stall ~40 min on teardown). */
+export const DEFAULT_CLOSE_TIMEOUT_MS = 5_000;
+
+function closeTimeoutMs(): number {
+  const raw = process.env.MEGACOMPACT_PGLITE_CLOSE_TIMEOUT_MS;
+  if (raw) {
+    const n = Number(raw);
+    if (Number.isFinite(n) && n > 0) return n;
+  }
+  return DEFAULT_CLOSE_TIMEOUT_MS;
+}
+
+/** Default cap for a PGlite search query. A WASM query that never resolves would
+ *  otherwise hang the calling turn (and node --test) forever — the catch below
+ *  only handles thrown errors, not a stalled promise. 0 disables the guard
+ *  (preserve original unbounded behavior). Mirrors the open/close timeouts. */
+export const DEFAULT_QUERY_TIMEOUT_MS = 10_000;
+
+function queryTimeoutMs(): number {
+  const raw = process.env.MEGACOMPACT_PGLITE_QUERY_TIMEOUT_MS;
+  if (raw !== undefined) {
+    const n = Number(raw);
+    if (Number.isFinite(n) && n >= 0) return n;
+  }
+  return DEFAULT_QUERY_TIMEOUT_MS;
+}
+
+/**
+ * Race a promise against a timeout. If the inner promise never settles, the
+ * timer fires, resolves with `undefined`, and the caller proceeds. This mirrors
+ * `withOpenTimeout` (pgOpenGuard.ts) but is local to the close path.
+ */
+function withCloseTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+): Promise<T | undefined> {
+  return Promise.race([
+    promise,
+    new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), timeoutMs)),
+  ]);
+}
+
 /** Close the index (test teardown / shutdown). Safe to call when unopened. */
 export async function closeVectorIndex(): Promise<void> {
   if (db) {
-    try {
-      await db.close();
-    } catch {
-      /* ignore */
+    const closePromise = db.close().catch(() => {});
+    const result = await withCloseTimeout(closePromise, closeTimeoutMs());
+    if (result === undefined) {
+      logWarn(
+        `close timed out after ${closeTimeoutMs()}ms (WASM teardown stalled; OS will reclaim)`,
+      );
     }
   }
   db = undefined;

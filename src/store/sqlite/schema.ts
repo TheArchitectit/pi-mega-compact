@@ -1,10 +1,19 @@
 /**
  * schema.ts — table creation, migrations, `ensureColumn`, PRAGMA setup.
+ *
+ * Thin pointer: the table DDL is grouped by concern in ./schema/* (core /
+ * turns / game / plan-v2) and composed here by initSchema. The schema_version
+ * seeding, idempotent column migrations, and achievement seeding stay in this
+ * file. Public API (initSchema / ensureColumn) is unchanged for callers.
  */
-import { DatabaseSync } from "node:sqlite";
+import type { DatabaseSync } from "node:sqlite";
 import { ACHIEVEMENT_DEFS } from "../../game/scoring.js";
+import { CORE_DDL } from "./schema/core.js";
+import { TURNS_DDL } from "./schema/turns.js";
+import { GAME_DDL } from "./schema/game.js";
+import { PLAN_V2_DDL } from "./schema/plan-v2.js";
 
-const SCHEMA_VERSION = 2;
+const SCHEMA_VERSION = 5;
 
 /**
  * Add `column` (with `decl`, e.g. "INTEGER") to `table` if it does not already
@@ -13,307 +22,77 @@ const SCHEMA_VERSION = 2;
  * input), so the unavoidable identifier interpolation here does not violate
  * PREVENT-002 (no external data reaches this SQL).
  */
-export function ensureColumn(db: DatabaseSync, table: string, column: string, decl: string): void {
-  const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
-  if (cols.some((c) => c.name === column)) return;
-  db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${decl}`);
+export function ensureColumn(
+	db: DatabaseSync,
+	table: string,
+	column: string,
+	decl: string,
+): void {
+	const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{
+		name: string;
+	}>;
+	if (cols.some((c) => c.name === column)) return;
+	db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${decl}`);
 }
 
 export function initSchema(db: DatabaseSync): void {
-  db.exec(`
-    CREATE TABLE IF NOT EXISTS context_chunks (
-      id                  TEXT NOT NULL,
-      session_id         TEXT NOT NULL,
-      region_hash        TEXT,
-      content_hash       TEXT,
-      content_hash2      TEXT,
-      content_hash_version INTEGER,
-      normalized_text    TEXT,
-      summary            TEXT,
-      topic_summary      TEXT,
-      summary_hash       TEXT,
-      key_decisions      TEXT,           -- JSON array
-      next_steps         TEXT,           -- JSON array
-      files_modified     TEXT,           -- JSON array
-      embedding_blob     BLOB,           -- float32 vector
-      token_estimate     INTEGER,
-      original_token_estimate INTEGER,    -- dropped region size (tokens saved = orig − stored)
-      timestamp          INTEGER,
-      dedup_status       TEXT DEFAULT 'active',
-      compressed_original BLOB           -- optional DR copy
-    );
-    -- Primary key is (session_id, id): checkpoint ids are unique per session
-    -- (chkpt_001 per session), not globally, so a bare id PK would collide
-    -- across sessions on the nextCheckpointId sequence.
-    CREATE UNIQUE INDEX IF NOT EXISTS idx_chunks_pk
-      ON context_chunks(session_id, id);
-    CREATE INDEX IF NOT EXISTS idx_chunks_session ON context_chunks(session_id);
-    CREATE INDEX IF NOT EXISTS idx_chunks_region ON context_chunks(region_hash);
-    CREATE INDEX IF NOT EXISTS idx_chunks_content ON context_chunks(content_hash);
-    -- Partial UNIQUE (QA #1): null content_hash rows never violate the constraint;
-    -- ON CONFLICT DO NOTHING makes backfill + L0 inserts safe.
-    CREATE UNIQUE INDEX IF NOT EXISTS idx_content_hash
-      ON context_chunks(session_id, content_hash) WHERE content_hash IS NOT NULL;
-
-    -- Sprint 11: MinHash signature + LSH bucket tables for L1 near-dup dedup.
-    CREATE TABLE IF NOT EXISTS minhash_signatures (
-      chunk_id          TEXT NOT NULL,
-      session_id        TEXT NOT NULL,
-      signature_version INTEGER NOT NULL,
-      signatures        TEXT NOT NULL,   -- JSON array of 256 uint32
-      PRIMARY KEY (chunk_id, signature_version)
-    );
-    CREATE INDEX IF NOT EXISTS idx_minhash_session ON minhash_signatures(session_id);
-
-    CREATE TABLE IF NOT EXISTS dedup_lsh_buckets (
-      bucket_key        TEXT NOT NULL,
-      chunk_id          TEXT NOT NULL,
-      session_id        TEXT NOT NULL,
-      signature_version INTEGER NOT NULL,
-      PRIMARY KEY (bucket_key, chunk_id)
-    );
-    CREATE INDEX IF NOT EXISTS idx_lsh_bucket ON dedup_lsh_buckets(bucket_key, session_id);
-
-    CREATE TABLE IF NOT EXISTS session_state (
-      session_id               TEXT PRIMARY KEY,
-      injected_checkpoint_ids TEXT,      -- JSON array
-      stored_region_hashes    TEXT       -- JSON array
-    );
-
-    CREATE TABLE IF NOT EXISTS meta (
-      key   TEXT PRIMARY KEY,
-      value TEXT
-    );
-
-    -- Sprint 13 (RAPTOR): hierarchical summary tree nodes. children are a JSON
-    -- array of child node ids (or raw leaf ids at the bottom); embedding_blob
-    -- is the node centroid. Additive; retrieval ignores this table until
-    -- Sprint 14 promotes RAPTOR out of shadow mode.
-    CREATE TABLE IF NOT EXISTS raptor_nodes (
-      id            TEXT NOT NULL,
-      session_id   TEXT NOT NULL,
-      level        INTEGER NOT NULL,
-      parent_id    TEXT,
-      children     TEXT,           -- JSON array of child ids
-      summary      TEXT,
-      embedding_blob BLOB,         -- float32 centroid
-      quality_marker TEXT DEFAULT 'low',
-      token_estimate INTEGER,
-      built_at     INTEGER,        -- S25: epoch ms when the tree was built (freshness guard)
-      PRIMARY KEY (session_id, id)
-    );
-    CREATE INDEX IF NOT EXISTS idx_raptor_session ON raptor_nodes(session_id);
-    CREATE INDEX IF NOT EXISTS idx_raptor_parent ON raptor_nodes(parent_id);
-
-    -- Foundation for future features (resume sessions, daily log, lessons
-    -- learned). Scaffolded now so all store data lives in SQLite from day one;
-    -- population is minimal (touchSession / logDaily on compact) and the full
-    -- UI/recall for these lands in later sprints.
-
-    -- Per-session registry (resume + per-repo session history).
-    CREATE TABLE IF NOT EXISTS sessions (
-      session_id    TEXT PRIMARY KEY,
-      repo          TEXT,
-      started_at    INTEGER,
-      ended_at      INTEGER,
-      last_compacted_at INTEGER,
-      status        TEXT DEFAULT 'active'
-    );
-
-    -- Append-only daily activity log (the "daily log" feature seed).
-    CREATE TABLE IF NOT EXISTS daily_log (
-      id            INTEGER PRIMARY KEY AUTOINCREMENT,
-      day           TEXT NOT NULL,     -- YYYY-MM-DD
-      session_id    TEXT,
-      event         TEXT,             -- e.g. 'compact'
-      detail        TEXT,
-      tokens_saved  INTEGER DEFAULT 0,
-      ts            INTEGER
-    );
-    CREATE INDEX IF NOT EXISTS idx_daily_log_day ON daily_log(day);
-
-    -- Active model/provider for cost estimation + the future multi-repo
-    -- dashboard (Phase 5b). One row per (repo, model change); latest wins.
-    CREATE TABLE IF NOT EXISTS model_snapshots (
-      id            INTEGER PRIMARY KEY AUTOINCREMENT,
-      repo_root     TEXT NOT NULL,
-      provider      TEXT NOT NULL,
-      provider_name TEXT,
-      model_id      TEXT NOT NULL,
-      model_name    TEXT,
-      input_rate    REAL,          -- USD per input token (Model.cost.input)
-      output_rate   REAL,          -- USD per output token (Model.cost.output)
-      context_window INTEGER,
-      max_tokens    INTEGER,
-      reasoning     INTEGER DEFAULT 0,
-      captured_at   INTEGER
-    );
-    CREATE INDEX IF NOT EXISTS idx_model_repo ON model_snapshots(repo_root);
-
-    -- Lessons learned (future recall/browse feature seed).
-    CREATE TABLE IF NOT EXISTS lessons (
-      id            INTEGER PRIMARY KEY AUTOINCREMENT,
-      session_id    TEXT,
-      repo          TEXT,
-      lesson        TEXT,
-      ts            INTEGER
-    );
-
-    -- Durable "save to memory" store (taken over from memory extensions).
-    -- One row per saved memory; scoped by repo so memory travels with the
-    -- clone. All params are parameterized (PREVENT-002).
-    CREATE TABLE IF NOT EXISTS memories (
-      id                INTEGER PRIMARY KEY AUTOINCREMENT,
-      repo              TEXT,
-      kind              TEXT DEFAULT 'note',   -- note | fact | decision | preference
-      content           TEXT NOT NULL,
-      tags              TEXT,                   -- JSON array of strings
-      created_at        INTEGER,
-      last_recalled_at  INTEGER,
-      -- S20 memory-RAG extension (auto-review add/replace/remove ops).
-      category          TEXT,                   -- typed bucket, e.g. decision | fact | preference
-      target            TEXT,                   -- optional subject/scope this memory targets
-      last_referenced   INTEGER,               -- last time memory was referenced by recall (epoch s)
-      source_turn       INTEGER                -- conversation turn that produced this memory
-    );
-    CREATE INDEX IF NOT EXISTS idx_memories_repo ON memories(repo);
-
-    -- FTS5 trigram virtual table (Sprint 9+ pg_trgm-equivalent verification).
-    CREATE VIRTUAL TABLE IF NOT EXISTS context_chunks_trgm USING fts5(
-      id UNINDEXED,
-      normalized_text,
-      tokenize='trigram'
-    );
-
-    -- S27: durable raw-transcript mirror (MEGACOMPACT_DB_MIRROR). Appended
-    -- RAW message bytes per session so a compacted window can be rehydrated
-    -- from the local store instead of the pi runtime transcript (which is
-    -- trimmed). PK is (content_hash, session_id) — NOT content_hash alone —
-    -- so identical content in different sessions never collides. Additive:
-    -- CREATE TABLE IF NOT EXISTS leaves existing DBs untouched on open until
-    -- the S27 mirror flag is flipped on. All queries parameterized (PREVENT-002).
-    CREATE TABLE IF NOT EXISTS raw_transcript (
-      content_hash      TEXT NOT NULL,
-      session_id        TEXT NOT NULL,
-      seq               INTEGER NOT NULL,
-      role              TEXT NOT NULL,
-      content_bytes     TEXT NOT NULL,
-      tool_name         TEXT,
-      message_timestamp INTEGER,          -- ORIGINAL msg ts at append, NOT served
-      checkpoint_epoch  TEXT NOT NULL,
-      PRIMARY KEY (content_hash, session_id)
-    );
-    CREATE INDEX IF NOT EXISTS idx_rt_session_seq ON raw_transcript(session_id, seq);
-    CREATE INDEX IF NOT EXISTS idx_rt_epoch ON raw_transcript(checkpoint_epoch);
-
-    -- S27: checkpoint-epoch registry. One row per compaction epoch; the
-    -- summary_message_text is the verbatim system message that replaced the
-    -- trimmed prefix. Informational bookkeeping (the raw_transcript rows are
-    -- authoritative); refresh-safe via ON CONFLICT(epoch_id) DO UPDATE.
-    CREATE TABLE IF NOT EXISTS checkpoint_epochs (
-      epoch_id             TEXT PRIMARY KEY,
-      session_id           TEXT NOT NULL,
-      started_seq          INTEGER NOT NULL,
-      committed_seq        INTEGER NOT NULL,
-      summary_message_text TEXT NOT NULL,
-      cut_index            INTEGER NOT NULL,
-      checkpoint_id        TEXT NOT NULL,
-      created_at           INTEGER NOT NULL
-    );
-    CREATE INDEX IF NOT EXISTS idx_epoch_session ON checkpoint_epochs(session_id, created_at DESC);
-
-    -- S27 Task 6: dedup_mirror for space-efficient deduplicated storage.
-    -- Each unique content_hash stores its bytes ONCE; raw_transcript rows
-    -- reference this table via content_ref instead of storing duplicate content_bytes inline.
-    CREATE TABLE IF NOT EXISTS dedup_mirror (
-      content_hash    TEXT PRIMARY KEY,
-      content_bytes   TEXT NOT NULL,
-      ref_count       INTEGER NOT NULL DEFAULT 1,
-      first_seen_seq  INTEGER NOT NULL,
-      created_at      INTEGER NOT NULL
-    );
-
-    -- S30 game mode: global toggle state (single row, id=1). Holds the
-    -- game-mode on/off switch, the active visual-effect theme id, and the TUI
-    -- widget display mode. Global across all repos; written by /mega-game and
-    -- the dashboard settings strip (S32). Local SQLite (PREVENT-PI-004).
-    CREATE TABLE IF NOT EXISTS game_state (
-      id                 INTEGER PRIMARY KEY CHECK(id = 1),
-      game_mode_on       INTEGER NOT NULL DEFAULT 0,
-      theme              TEXT NOT NULL DEFAULT 'transparent',
-      tui_display_mode   TEXT NOT NULL DEFAULT 'full'
-                          CHECK(tui_display_mode IN ('full','minimal'))
-    );
-    -- S33 game mode: per-repo leaderboard metrics. One row per recorded event
-    -- (turn_end / session_compact); leaderboard() derives rankings. 'repos' is
-    -- derived (COUNT DISTINCT, never recorded). Local SQLite (PREVENT-PI-004).
-    CREATE TABLE IF NOT EXISTS game_scores (
-      repo_root TEXT NOT NULL,
-      metric    TEXT NOT NULL CHECK(metric IN ('cache','dedupe','turns','repos','mega_cache')),
-      ts        INTEGER NOT NULL,
-      value     REAL NOT NULL,
-      meta      TEXT,
-      PRIMARY KEY(repo_root, metric, ts)
-    ) WITHOUT ROWID;
-    CREATE INDEX IF NOT EXISTS idx_game_scores_metric_ts ON game_scores(metric, ts);
-
-    -- S35 game mode: achievements (9 rows, seeded idempotently on first open).
-    -- hidden=1 AND unlocked_at IS NULL => render NOTHING (no teaser). Local SQLite.
-    CREATE TABLE IF NOT EXISTS game_achievements (
-      id          TEXT PRIMARY KEY,
-      title       TEXT NOT NULL,
-      description TEXT NOT NULL,
-      hidden      INTEGER NOT NULL DEFAULT 0 CHECK(hidden IN (0,1)),
-      icon        TEXT,
-      unlocked_at INTEGER NULL
-    ) WITHOUT ROWID;
-
-    -- v0.8.8 Perf dashboard: append-only local instrumentation samples (one row
-    -- per turn / provider round-trip / 5s cpu-mem tick / snapshot-recompute).
-    -- Drives the dashboard Perf tab. Local SQLite (PREVENT-PI-004); parameterized
-    -- accessors in perf-samples.ts (PREVENT-002).
-    CREATE TABLE IF NOT EXISTS perf_samples (
-      id    INTEGER PRIMARY KEY AUTOINCREMENT,
-      ts    INTEGER NOT NULL,
-      kind  TEXT NOT NULL,
-      value REAL NOT NULL,
-      meta  TEXT
-    );
-    CREATE INDEX IF NOT EXISTS idx_perf_samples_ts ON perf_samples(ts);
-    CREATE INDEX IF NOT EXISTS idx_perf_samples_kind_ts ON perf_samples(kind, ts);
-  `);
-  // Idempotent column migrations. `CREATE TABLE IF NOT EXISTS` is a no-op on a
-  // pre-existing table, so new columns added to context_chunks after a store was
-  // first created (e.g. original_token_estimate in v0.4.2) must be ALTERed in for
-  // databases created by an older version — otherwise repoStats()/upsert crash
-  // with "no such column" and the extension fails to load. Additive only.
-  ensureColumn(db, "context_chunks", "original_token_estimate", "INTEGER");
-  // S27 Task 6: content_ref column in raw_transcript for dedup_mirror references.
-  ensureColumn(db, "raw_transcript", "content_ref", "TEXT");
-  // S20 memory-RAG extension: additive columns for auto-review ops. Idempotent —
-  // only alters DBs created by an older version that lack these columns.
-  ensureColumn(db, "memories", "category", "TEXT");
-  ensureColumn(db, "memories", "target", "TEXT");
-  ensureColumn(db, "memories", "last_referenced", "INTEGER");
-  ensureColumn(db, "memories", "source_turn", "INTEGER");
-  // S25: RAPTOR freshness-guard timestamp. Additive; old DBs have NULL → 0 →
-  // treated as stale → flat fallback (safe).
-  ensureColumn(db, "raptor_nodes", "built_at", "INTEGER");
-  // S35: idempotent seed of the 9 achievement rows. ON CONFLICT(id) DO
-  // NOTHING so a re-open never clobbers an already-unlocked row's
-  // unlocked_at. No user input reaches this SQL (PREVENT-002 safe).
-  const seedAch = db.prepare(
-    `INSERT INTO game_achievements (id, title, description, hidden, icon)
+	db.exec(CORE_DDL);
+	db.exec(TURNS_DDL);
+	db.exec(GAME_DDL);
+	db.exec(PLAN_V2_DDL);
+	// Idempotent column migrations. `CREATE TABLE IF NOT EXISTS` is a no-op on a
+	// pre-existing table, so new columns added to context_chunks after a store was
+	// first created (e.g. original_token_estimate in v0.4.2) must be ALTERed in for
+	// databases created by an older version — otherwise repoStats()/upsert crash
+	// with "no such column" and the extension fails to load. Additive only.
+	ensureColumn(db, "context_chunks", "original_token_estimate", "INTEGER");
+	// S27 Task 6: content_ref column in raw_transcript for dedup_mirror references.
+	ensureColumn(db, "raw_transcript", "content_ref", "TEXT");
+	// S20 memory-RAG extension: additive columns for auto-review ops. Idempotent —
+	// only alters DBs created by an older version that lack these columns.
+	ensureColumn(db, "memories", "category", "TEXT");
+	ensureColumn(db, "memories", "target", "TEXT");
+	ensureColumn(db, "memories", "last_referenced", "INTEGER");
+	ensureColumn(db, "memories", "source_turn", "INTEGER");
+	// S25: RAPTOR freshness-guard timestamp. Additive; old DBs have NULL → 0 →
+	// treated as stale → flat fallback (safe).
+	ensureColumn(db, "raptor_nodes", "built_at", "INTEGER");
+	// S42D/QA perf: session-scoped built_at ordering. Must follow ensureColumn
+	// above — old DBs already have raptor_nodes without built_at, so CREATE TABLE
+	// IF NOT EXISTS is a no-op that doesn't add the column, and moving this index
+	// inside the DDL block caused "no such column: built_at" on upgrade.
+	db.exec(
+		"CREATE INDEX IF NOT EXISTS idx_raptor_session_built ON raptor_nodes(session_id, built_at DESC)",
+	);
+	// S43: turn_index on raw_transcript so a message points directly at its
+	// conversation turn (otherwise it must be inferred from seq ordering). NULL
+	// for legacy rows — turns written before S43 have no turn link.
+	ensureColumn(db, "raw_transcript", "turn_index", "INTEGER");
+	// S43: conversation_id + last_turn_id on session_state (legacy DBs have NULL).
+	ensureColumn(db, "session_state", "conversation_id", "TEXT");
+	ensureColumn(db, "session_state", "last_turn_id", "INTEGER");
+	// Sprint H (B2): store_error_score column on context_health — the 6th health
+	// axis. Additive; DBs created before this version have NULL → the health
+	// handler degrades to 1.0 (no data → healthy), matching the empty-ring rule.
+	ensureColumn(db, "context_health", "store_error_score", "REAL");
+	// S35: idempotent seed of the 9 achievement rows. ON CONFLICT(id) DO
+	// NOTHING so a re-open never clobbers an already-unlocked row's
+	// unlocked_at. No user input reaches this SQL (PREVENT-002 safe).
+	const seedAch = db.prepare(
+		`INSERT INTO game_achievements (id, title, description, hidden, icon)
      VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO NOTHING`,
-  );
-  for (const d of ACHIEVEMENT_DEFS) {
-    seedAch.run(d.id, d.title, d.description, d.hidden ? 1 : 0, d.icon);
-  }
+	);
+	for (const d of ACHIEVEMENT_DEFS) {
+		seedAch.run(d.id, d.title, d.description, d.hidden ? 1 : 0, d.icon);
+	}
 
-  const v = db.prepare("SELECT value FROM meta WHERE key='schema_version'").get() as
-    | { value: string }
-    | undefined;
-  if (!v) {
-    db.prepare("INSERT INTO meta(key, value) VALUES(?, ?)").run("schema_version", String(SCHEMA_VERSION));
-  }
+	const v = db
+		.prepare("SELECT value FROM meta WHERE key='schema_version'")
+		.get() as { value: string } | undefined;
+	if (!v) {
+		db.prepare("INSERT INTO meta(key, value) VALUES(?, ?)").run(
+			"schema_version",
+			String(SCHEMA_VERSION),
+		);
+	}
 }

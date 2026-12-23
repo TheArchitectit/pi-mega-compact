@@ -24,6 +24,10 @@ export interface DedupDecisionEvent {
   latencyMs: number;
   /** True when this dedup was later found to be a false positive. */
   falsePositive?: boolean;
+  /** Cosine similarity score (L2 semantic tier) or 1 for exact match (L0/L1). */
+  similarityScore?: number;
+  /** Checkpoint ID of the matched entry. */
+  matchedId?: string;
 }
 
 export interface DedupMetrics {
@@ -169,3 +173,68 @@ export function defaultMetricsPath(stateDir: string = STATE_DIR_DEFAULT): string
 export function defaultEventsPath(stateDir: string = STATE_DIR_DEFAULT): string {
   return join(stateDir, "events.log");
 }
+
+// ---------------------------------------------------------------------------
+// S45 CRAG quality metrics event
+// ---------------------------------------------------------------------------
+
+export interface RecallQualityEvent {
+  ts: number;
+  sessionId: string;
+  tier: "CRAG";
+  score: number;
+  breakdown: { relevance: number; coverage: number; diversity: number; specificity: number };
+  expanded: boolean;
+  reRetrieved: boolean;
+  uncalibrated: boolean;
+  weights: { relevance: number; coverage: number; diversity: number; specificity: number };
+  note?: string;
+  error?: string;
+}
+
+/**
+ * Append a RecallQualityEvent to events.log (best-effort, non-fatal).
+ * Follows the same append-one-JSON-line pattern as logDecision.
+ */
+export function logRecallQuality(path: string, ev: RecallQualityEvent): void {
+  try {
+    mkdirSync(dirname(path), { recursive: true });
+    appendFileSync(path, JSON.stringify(ev) + "\n", "utf-8");
+  } catch {
+    /* best-effort — never break the extension */
+  }
+}
+
+// ---------------------------------------------------------------------------
+// ML5-B encoder bench events (consumer-facing for the dashboard + evidence)
+// ---------------------------------------------------------------------------
+
+/**
+ * Append a structured ML5-B bench event to events.log (best-effort, non-fatal).
+ * Mirrors the extension's appendEvent schema ({ ts, event, ...fields }) so the
+ * dashboard live-stream tail and evidence tooling parse the four
+ * `vector_cortex_encoder_bench_*` events identically. The bench is developer/
+ * evidence tooling with no runtime gating; this only records its results.
+ */
+export function logBenchEvent(
+  path: string,
+  event: string,
+  fields: Record<string, unknown>,
+): void {
+  try {
+    mkdirSync(dirname(path), { recursive: true });
+    appendFileSync(path, JSON.stringify({ ts: Date.now(), event, ...fields }) + "\n", "utf8");
+  } catch {
+    /* best-effort — never break the caller */
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Dedup audit trail (external-audit item #2)
+// ---------------------------------------------------------------------------
+// The event shape and its append helper are DEFINED in vectorStore/dedup-audit.ts,
+// co-located with the only recorder that emits them (this file already carries
+// decision events + the metrics snapshot + FP alerting and must stay under its
+// 300-line soft limit). Re-exported here so callers that treat monitoring.ts as
+// the events.log barrel — including the dashboard SSE tail — keep one import.
+export { logDedupAudit, type DedupAuditEvent } from "./vectorStore/dedup-audit.js";

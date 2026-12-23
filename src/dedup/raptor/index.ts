@@ -1,10 +1,10 @@
 /**
- * index.ts — RAPTOR orchestrator (Sprint 13, Phase 6).
+ * index.ts — RAPTOR orchestrator (Sprint 13, Phase 6 → promoted to live in S42B).
  *
  * Entry point that turns a session's leaves into a hierarchical summary tree.
- * Shadow mode (RAPTOR_SHADOW_MODE default true): the tree is BUILT and PERSISTED
- * to raptor_nodes + logged, but is NOT used to serve retrieval. The live
- * vectorStore.search path is untouched until Sprint 14 promotes RAPTOR.
+ * The tree is BUILT, PERSISTED to raptor_nodes, and SERVED in recall queries
+ * when RAPTOR_ENABLED=true (default). Set RAPTOR_SHADOW_MODE=true to build +
+ * persist only without serving (transition/eval use).
  *
  * PREVENT-PI-004: no network here. Any Ollama call lives in summarizer.ts
  * (localhost-only, annotated). This module is pure orchestration.
@@ -13,13 +13,20 @@
 import type { Embedder } from "../../embedder.js";
 import { defaultEmbedder } from "../../embedder.js";
 import { buildRaptorTree, type Leaf, type RaptorTree } from "./tree.js";
+import { incrementRaptorTree } from "./incremental.js";
 import { stagedExpansion } from "./retrieval.js";
 import { Logger } from "../../log.js";
 import { saveRaptorTree, listRaptorNodes } from "../../store/sqlite.js";
+import { insertBuildHistory, computeCoherenceScore } from "./buildHistory.js";
+import { loadDedupConfig } from "../../config/dedup.js";
 
-/** Shadow mode is on by default; set RAPTOR_SHADOW_MODE=false to serve live. */
+/**
+ * Shadow mode default OFF: the tree is built, persisted, AND served when
+ * RAPTOR_ENABLED=true (the Setup tab toggle). Set RAPTOR_SHADOW_MODE=true to
+ * build + persist only (transition/eval use without serving live recall).
+ */
 export function isShadowMode(): boolean {
-  return process.env.RAPTOR_SHADOW_MODE !== "false";
+  return process.env.RAPTOR_SHADOW_MODE === "true";
 }
 
 export interface RaptorOrchestratorOptions {
@@ -49,15 +56,39 @@ export function runRaptor(
 ): RaptorTree | null {
   const embedder = opts.embedder ?? defaultEmbedder();
   const logger = opts.logger;
+  const startedAt = opts.builtAt ?? Date.now();
+  const builtAt = startedAt;
   try {
-    const tree = buildRaptorTree(leaves, {
-      embedder,
-      budgetMs: opts.budgetMs,
-      clustersPerLevel: opts.clustersPerLevel,
-      consistencyThreshold: opts.consistencyThreshold,
-    });
-    const builtAt = opts.builtAt ?? Date.now();
-    saveRaptorTree(opts.sessionId, tree, builtAt, opts.stateDir);
+    // Try incremental update first when the flag is ON (Sprint 26, #7).
+    // The incremental path reads the existing tree, diffs by leaf id, and
+    // inserts only new leaves into the nearest clusters. Falls back to a full
+    // rebuild when the tree is missing, corrupted, or >50% of nodes are new.
+    const cfg = loadDedupConfig();
+    let tree: RaptorTree | null = null;
+    if (cfg.RAPTOR_INCREMENTAL) {
+      tree = incrementRaptorTree(leaves, leaves, {
+        embedder,
+        stateDir: opts.stateDir,
+        sessionId: opts.sessionId,
+        budgetMs: opts.budgetMs,
+        clustersPerLevel: opts.clustersPerLevel,
+        consistencyThreshold: opts.consistencyThreshold,
+        logger,
+        builtAt,
+      });
+    }
+
+    // Fall back to full rebuild when incremental returned null (not attempted,
+    // tree missing, ratio exceeded, or internal error).
+    if (!tree) {
+      tree = buildRaptorTree(leaves, {
+        embedder,
+        budgetMs: opts.budgetMs,
+        clustersPerLevel: opts.clustersPerLevel,
+        consistencyThreshold: opts.consistencyThreshold,
+      });
+      saveRaptorTree(opts.sessionId, tree, builtAt, opts.stateDir);
+    }
     logger?.info("raptor_build", {
       sessionId: opts.sessionId,
       nodes: tree.nodes.size,
@@ -66,6 +97,42 @@ export function runRaptor(
       timedOut: tree.timedOut,
       shadow: isShadowMode(),
     });
+    // S42D: record structured build history (coherence score + leaf count) so
+    // the freshness check can skip the next rebuild when the tree is recent
+    // and the chunk count is stable. Best-effort: a history-write failure must
+    // never break the build.
+    try {
+      // Map leaf id → embedding so computeCoherenceScore can score real
+      // intra-cluster spread (without this, leaves collapse to parent centroids
+      // and the score inflates to ~1.0 for every tree).
+      const leafEmbs = new Map<string, number[]>();
+      for (const l of leaves) if (l.embedding.length > 0) leafEmbs.set(l.id, l.embedding);
+      const coherence = computeCoherenceScore(tree, leafEmbs);
+      insertBuildHistory(
+        {
+          sessionId: opts.sessionId,
+          stateDir: opts.stateDir,
+          startedAt,
+          completedAt: Date.now(),
+          nodeCount: tree.nodes.size,
+          leafCount: leaves.length,
+          depth: tree.levels,
+          configJson: JSON.stringify({
+            budgetMs: opts.budgetMs,
+            clustersPerLevel: opts.clustersPerLevel,
+            consistencyThreshold: opts.consistencyThreshold,
+          }),
+          coherenceScore: coherence,
+          timedOut: tree.timedOut,
+        },
+        opts.stateDir,
+      );
+    } catch (histErr) {
+      logger?.warn("raptor_build_history_failed", {
+        sessionId: opts.sessionId,
+        error: String(histErr instanceof Error ? histErr.message : histErr),
+      });
+    }
     if (isShadowMode()) {
       // Build + log only. Do NOT replace retrieval.
       logger?.info("raptor_shadow", { sessionId: opts.sessionId, served: false });

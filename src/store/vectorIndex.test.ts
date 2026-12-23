@@ -12,7 +12,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -22,6 +22,7 @@ import {
   searchAsync,
   closeVectorIndex,
   isVectorIndexDisabled,
+  DEFAULT_CLOSE_TIMEOUT_MS,
 } from "./vectorIndex.js";
 
 /** A 512-dim unit-ish vector with a single spike at `idx` (deterministic NN). */
@@ -95,6 +96,30 @@ test("dimension guard: non-512 vectors are skipped, never corrupt the index", as
   }
 });
 
+test("corrupt-dir self-heal: torn PGlite dir is deleted + retried, never crashes", async () => {
+  delete process.env.MEGACOMPACT_PGLITE_DISABLED;
+  const dir = isolateIndexDir();
+  try {
+    await closeVectorIndex();
+    // Tear the dir: garbage bytes where PGlite expects its data/ files.
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "data"), Buffer.from([0xde, 0xad, 0xbe, 0xef, 0xde, 0xad]));
+    // openPgLite(retryOnCorrupt=true) deletes + retries; if that still fails it
+    // disables gracefully. Either path must NOT throw.
+    const pg = await initVectorIndex();
+    assert.ok(pg, "index self-healed after corruption ");
+    // And the index works after heal: upsert + search round-trip.
+    await upsertEmbedding("/repoE/.pi/mega-compact", "sessE", "chkpt_001", spikeVec(7));
+    const hits = await searchAsync(spikeVec(7), { k: 1 });
+    assert.equal(hits.length, 1, "search works on the healed index");
+    assert.equal(hits[0].checkpointId, "chkpt_001");
+  } finally {
+    await closeVectorIndex();
+    rmSync(dir, { recursive: true, force: true });
+    delete process.env.MEGACOMPACT_VECTOR_INDEX_DIR;
+  }
+});
+
 test("kill-switch: MEGACOMPACT_PGLITE_DISABLED disables the index gracefully", async () => {
   const dir = isolateIndexDir();
   process.env.MEGACOMPACT_PGLITE_DISABLED = "true";
@@ -110,6 +135,55 @@ test("kill-switch: MEGACOMPACT_PGLITE_DISABLED disables the index gracefully", a
   } finally {
     delete process.env.MEGACOMPACT_PGLITE_DISABLED;
     await closeVectorIndex();
+    rmSync(dir, { recursive: true, force: true });
+    delete process.env.MEGACOMPACT_VECTOR_INDEX_DIR;
+  }
+});
+
+test("closeVectorIndex resolves within timeout when db.close() stalls", async () => {
+  const dir = isolateIndexDir();
+  const shortTimeoutMs = 100;
+  const prevTimeout = process.env.MEGACOMPACT_PGLITE_CLOSE_TIMEOUT_MS;
+  process.env.MEGACOMPACT_PGLITE_CLOSE_TIMEOUT_MS = String(shortTimeoutMs);
+  try {
+    const pg = await initVectorIndex();
+    assert.ok(pg, "index should initialize before we break close");
+
+    // Verify the default constant is sane for production use.
+    assert.equal(DEFAULT_CLOSE_TIMEOUT_MS, 5_000, "default timeout is 5s");
+
+    // Monkey-patch db.close to simulate WASM teardown stall (never settles).
+    // We reach the module-internal `db` via the same globalPGlite() singleton
+    // used by all vectorIndex.ts functions.
+    const pglite = pg as unknown as { close: () => Promise<never> };
+    const origClose = pglite.close;
+    pglite.close = () => new Promise<never>(() => {
+      /* deliberately never settles — the wedge we protect against */
+    });
+
+    const t0 = Date.now();
+    await closeVectorIndex();
+    const elapsed = Date.now() - t0;
+
+    assert.ok(
+      elapsed < shortTimeoutMs * 5,
+      `closeVectorIndex returned in ${elapsed}ms (timeout ${shortTimeoutMs}ms) — must not hang`,
+    );
+    assert.equal(isVectorIndexDisabled(), false, "singleton reset after timeout");
+
+    // Restore so cleanup can proceed; assign a fresh closeable PGlite is
+    // impossible, so we re-init in a fresh dir to get a clean singleton.
+    pglite.close = origClose;
+  } finally {
+    process.env.MEGACOMPACT_PGLITE_CLOSE_TIMEOUT_MS =
+      prevTimeout !== undefined ? prevTimeout : "";
+    if (prevTimeout === undefined) delete process.env.MEGACOMPACT_PGLITE_CLOSE_TIMEOUT_MS;
+    delete process.env.MEGACOMPACT_VECTOR_INDEX_DIR;
+    // Re-init in a fresh dir so cleanup's closeVectorIndex() works.
+    const freshDir = isolateIndexDir();
+    try { await initVectorIndex(); } catch { /* best-effort */ }
+    await closeVectorIndex();
+    rmSync(freshDir, { recursive: true, force: true });
     rmSync(dir, { recursive: true, force: true });
     delete process.env.MEGACOMPACT_VECTOR_INDEX_DIR;
   }

@@ -6,6 +6,9 @@ dist/
 .env
 .env.*
 .DS_Store
+err.txt
+global-hitter.cjs
+worker.exp.cjs
 
 # FORBIDDEN — npm is the ONLY distribution path (PREVENT-DIST-001).
 # Never produce or commit a `.tgz` (`npm pack`); tarballs bypass pi's package
@@ -28,8 +31,16 @@ guardrails-template/
 sess_*
 sqlite.db
 
+.claude/
+.crew/
+
 # Local runtime audit/state dir from pi-crew / mega-compact
 .crew/
+
+# Stray state dirs from dashboard test runs + accidental CLI-arg artifact dirs
+.mega-compact/
+--port/
+
 
 # PGlite vector index (Slice 2) + stray :memory: pgdata artifact from bad dataDir
 mega-compact-vector/
@@ -46,3 +57,21 @@ tmp/
 
 # Benchmark results (per-run, not committed)
 scripts/benchmark/out/
+# Playwright MCP scratch dir + ad-hoc debug screenshots
+.playwright-mcp/
+*-tab-fixed.png
+
+# Local agent/session state (never track)
+.claw/
+.clawd-todos.json
+.pi-subagents/
+scripts/__pycache__/
+
+# Python bytecode caches (training/vector-cortex pipeline)
+__pycache__/
+*.pyc
+
+# VC1C downgrade exporter output (generated legacy copy + report; not authority
+# data and never committed — kept out of the tree so deploy.sh's clean-tree
+# publish gate is not tripped by an evidence run).
+conformance/vector-cortex/downgrade/

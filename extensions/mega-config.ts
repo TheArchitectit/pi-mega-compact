@@ -10,168 +10,114 @@
 import { STATE_DIR_DEFAULT } from "../src/config.js";
 import { join } from "node:path";
 import { execSync } from "node:child_process"; // guardrails-allow PREVENT-PI-004: read-only `git rev-parse` to scope the store per-repo
+import type { MegaConfig } from "./mega-config-types.js";
 
 /**
- * Named compaction tiers. A tier sets the token threshold at which the
- * auto-trigger persists a checkpoint; pick by how aggressively you want the
- * session trimmed. Explicit MEGACOMPACT_THRESHOLD_TOKENS always wins.
+ * Named compaction tiers — each tier sets the compaction fire point as a
+ * FRACTION of the model's context window (NOT a static token amount): the live
+ * + durable trim fire at `tier × window`, so they always fire BELOW pi's native
+ * auto-compaction (~80% of window) for any model size (200k or 1M). Pick by how
+ * aggressively you want the session trimmed. Explicit
+ * MEGACOMPACT_THRESHOLD_TOKENS always wins (`custom`, tierPct null — absolute,
+ * never percent-scaled). This is the SINGLE source of truth for tier fractions;
+ * `keyof typeof COMPACT_TIERS` is the `CompactTier` type and
+ * `raw in COMPACT_TIERS` validates a named preset name.
  */
 export const COMPACT_TIERS = {
-  low: 50_000,
-  medium: 100_000,
-  high: 200_000,
-  ultra: 1_000_000,
-  mega: 10_000_000,
+	low: 0.5,
+	medium: 0.6,
+	high: 0.7,
+	ultra: 0.7,
+	mega: 0.75,
 } as const;
 export type CompactTier = keyof typeof COMPACT_TIERS;
 
 /**
- * Compaction thresholds as a FRACTION of the model's context window (NOT a
- * static token amount). The live + durable trim fire at tier% of the window,
- * so they always fire BELOW pi's native auto-compaction (~80% of window) for
- * any model size (200k or 1M). `custom` (explicit MEGACOMPACT_THRESHOLD_TOKENS)
- * is NOT scaled by this map — it stays an absolute token count.
+ * Boot-fallback context window (env-overridable). Used ONLY as a display/seed
+ * placeholder before the first real context event supplies the provider's
+ * window — the live fire point (`effectiveThresholdImpl`) DEFERS (returns
+ * `+Infinity`) when the window is unknown, so this value is never a guessed
+ * gate. Default 200k keeps the display seed stable; set
+ * `MEGACOMPACT_DEFAULT_CONTEXT_WINDOW=<tokens>` to repoint it (e.g. for a
+ * 32k-model fleet the seed should reflect that).
  */
-export const TIER_PCT: Record<CompactTier, number> = {
-  low: 0.5,
-  medium: 0.6,
-  high: 0.7,
-  ultra: 0.7,
-  mega: 0.75,
-};
+export const DEFAULT_CONTEXT_WINDOW = envFlag(
+	"MEGACOMPACT_DEFAULT_CONTEXT_WINDOW",
+	200_000,
+);
 
 /**
- * Resolved, frozen-at-load config. `tier` is the base compaction PRESET chosen
- * by env (low/medium/high/ultra/mega) — it sets the threshold token budget and
- * is NOT changed at runtime (the /mega-tier command was removed in S24). The
- * *displayed* tier the user sees in the toolbar/dashboard is the LIVE pressure
- * band (see MegaRuntime.pressureBand), which climbs low→mega as context fills.
+ * Display seed for the progress-bar "saved tokens goal" denominator. The live
+ * value grows dynamically (`run.ts`: `savedGoal = ceil(tokensSaved × 1.25)` once
+ * exceeded), so this is only the initial target before the first compaction.
+ * Derived from the low-tier fire point at the default window (no bare magic):
+ * `COMPACT_TIERS.low × DEFAULT_CONTEXT_WINDOW`. Display-only.
  */
-export interface MegaConfig {
-  tier: CompactTier | "custom";
-  /**
-   * Compaction threshold as a fraction of the model context window (e.g. 0.70
-   * for "high"). null for `custom` (explicit MEGACOMPACT_THRESHOLD_TOKENS, which
-   * stays an ABSOLUTE token count, never percent-scaled).
-   */
-  tierPct: number | null;
-  thresholdTokens: number;
-  stateDir: string;
-  fastGatePct: number;
-  anchorUserMessages: number;
-  preserveRecent: number;
-  /** High-pressure floor for preserveRecent — when context is near the limit
-   *  we compact deeper, but never below this (keeps recent turns for coherence). */
-  preserveRecentMin: number;
-  auto: boolean;
-  autoInline: boolean;
-  autoInlineK: number;
-  /** S28: auto-continue the agent after a max-output-token length stop by
-   *  reusing the existing S16 resume-nudge. Default true. Off = silent (the
-   *  prior behavior). PREVENT-PI-003: restart via user-role sendUserMessage. */
-  autoContinueLengthStop: boolean;
-  /** S38: max retries for transient errors (5xx/429/network/max-output-token
-   *  text that is NOT a length stopReason — S28 owns those). Default 5.
-   *  `0` disables all transient retries (reverts to S28-only). */
-  autoRetryTransientMax: number;
-  /** S38: max retries for permanent errors (auth/config/malformed). Default 1.
-   *  `0` disables permanent-error retries. */
-  autoRetryPermanentMax: number;
-  /** S38.5: strict race-guard — 30s cooldown + deferred ctx.compact() re-check
-   *  (closes the first-race-in-burst window). Default true. `false` reverts to
-   *  the v0.7.4 synchronous 10s-cooldown behavior. */
-  raceGuardStrict: boolean;
-  /** S38.6: max consecutive errors before circuit-breaker trips (stops retrying).
-   *  Default 10. When `errorRetryCount` exceeds this across multiple turns,
-   *  the extension stops retrying until a successful turn resets it. */
-  maxConsecutiveErrors: number;
-  /** S38.7: hard-stop switch — when true, ALL error retries are disabled.
-   *  Default false. Set via env to force S28-only behavior (length-stop continues
-   *  only). */
-  errorRetryHardStop: boolean;
-  /** S29: override the auto-compact fire point for tiered configs, as a
-   *  fraction of the context window (e.g. 0.85). null = inherit the tier's
-   *  tierPct (default; preserves existing fire points). The context-handler
-   *  gate fires on context % (reliable), not token count (under-reported),
-   *  so it catches the overshoot that causes max-output-token truncation.
-   *  `custom` (tierPct null) ignores this — it keeps the absolute token gate. */
-  autoPctTrigger: number | null;
-  dedupSim: number;
-  /** RAPTOR hierarchical recall enabled (Fix D). Drives both live recall and
-   *  the durable-trim summary source (root summary). */
-  raptorEnabled: boolean;
-  /** Legacy v0.4.28 behavior: auto-trigger calls ctx.compact() (which STOPS
-   *  the agent). Default false — the S16 redesign uses the live context-event
-   *  trim + pi native auto-compaction instead (compact and continue). Kept for
-   *  one release as rollback. */
-  legacyDurableTrim: boolean;
-  /** S27: durable raw-transcript DB mirror (MEGACOMPACT_DB_MIRROR). When on,
-   *  raw message bytes + checkpoint-epoch bookkeeping are appended to the
-   *  SQLite store so a compacted window can be rehydrated locally instead of
-   *  from the pi runtime transcript. Default OFF — additive, no behavior
-   *  change until flipped on. legacyDurableTrim takes precedence (the legacy
-   *  v0.4.28 ctx.compact() path does not emit the S27 mirror hook). */
-  dbMirror: boolean;
-  /** Cross-repo recall enabled (S17). Resume + /mega-recall --cross-repo can
-   *  pull checkpoints from OTHER repos via the PGlite HNSW index. Default true. */
-  crossRepoEnabled: boolean;
-  /** Stricter cosine floor for cross-repo hits (S17). Default 0.90 (trigram) /
-   *  tighter than same-repo so only genuinely-relevant cross-repo context is
-   *  injected. */
-  crossRepoCosine: number;
-  /** Memory-RAG auto-review enabled (S20). Every memoryReviewInterval turns the
-   *  conversation is auto-reviewed into durable add/replace/remove memories. */
-  memoryAutoReview: boolean;
-  /** Turn cadence for the auto-review scan (S20). Default 10. */
-  memoryReviewInterval: number;
-  /** Token ceiling for the re-injected recall block (Fix C). Recall stops
-   *  adding checkpoints once the block would exceed this — bounds read-path
-   *  token cost so it can never net-inflate the window. */
-  recallMaxTokens: number;
-  /** Inline-dedupe recalled checkpoints against the live window (Fix C): drop
-   *  a hit whose summary is ≥ dedupSim similar to a live message — "dedupe on
-   *  inline/read" so we never re-inject context already resident. */
-  windowDedupe: boolean;
-  debug: boolean;
-}
+export const DEFAULT_SAVED_GOAL = Math.round(
+	COMPACT_TIERS.low * DEFAULT_CONTEXT_WINDOW,
+);
 
+// MegaConfig type moved to mega-config-types.ts (delegate-shell split, PC-A)
+// so this runtime config barrel stays under the 400-line soft limit.
+export type { MegaConfig } from "./mega-config-types.js";
 function envFlag(name: string, fallback: number): number {
-  const v = process.env[name];
-  if (v == null || v === "") return fallback;
-  const n = Number(v);
-  return Number.isFinite(n) ? n : fallback;
+	const v = process.env[name];
+	if (v == null || v === "") return fallback;
+	const n = Number(v);
+	return Number.isFinite(n) ? n : fallback;
 }
 function envBool(name: string, fallback: boolean): boolean {
-  const v = process.env[name];
-  if (v == null || v === "") return fallback;
-  return v === "true" || v === "1";
+	const v = process.env[name];
+	if (v == null || v === "") return fallback;
+	return v === "true" || v === "1";
 }
 
 /**
  * Resolve the effective token threshold from TIER (or explicit) env vars.
  *
  * For a named tier the returned `thresholdTokens` is a BOOT FALLBACK
- * (`round(tierPct * 200_000)`) — sane before any context event reaches the
- * runtime. The true fire point is computed per-window at runtime via
+ * (`round(tierPct * DEFAULT_CONTEXT_WINDOW)`) — sane before any context event
+ * reaches the runtime. The true fire point is computed per-window at runtime via
  * `effectiveThresholdTokens(...)`. `custom` (explicit MEGACOMPACT_THRESHOLD_TOKENS)
  * keeps `tierPct: null` and an ABSOLUTE `thresholdTokens` (never percent-scaled).
  */
 function resolveThreshold(): {
-  tier: CompactTier | "custom";
-  tierPct: number | null;
-  thresholdTokens: number;
+	tier: CompactTier | "custom";
+	tierPct: number | null;
+	thresholdTokens: number;
 } {
-  const explicit = process.env.MEGACOMPACT_THRESHOLD_TOKENS;
-  if (explicit != null && explicit !== "") {
-    const n = Number(explicit);
-    if (Number.isFinite(n)) return { tier: "custom", tierPct: null, thresholdTokens: n };
-  }
-  const raw = (process.env.MEGACOMPACT_TIER ?? "low").toLowerCase();
-  const tier = (raw in COMPACT_TIERS ? raw : "low") as CompactTier;
-  const tierPct = TIER_PCT[tier];
-  // Boot fallback: sane gate before the first context event provides a window.
-  const thresholdTokens = Math.round(tierPct * 200_000);
-  return { tier, tierPct, thresholdTokens };
+	const explicit = process.env.MEGACOMPACT_THRESHOLD_TOKENS;
+	if (explicit != null && explicit !== "") {
+		const n = Number(explicit);
+		if (Number.isFinite(n))
+			return { tier: "custom", tierPct: null, thresholdTokens: n };
+	}
+	const raw = (process.env.MEGACOMPACT_TIER ?? "low").toLowerCase();
+	const tier = (raw in COMPACT_TIERS ? raw : "low") as CompactTier;
+	let tierPct: number = COMPACT_TIERS[tier];
+	// 3WF-2 threshold invariant: under the umbrella, when no named tier is set
+	// the fire point is the configurable % of the ACTUAL model window (default
+	// 0.80 — "20% free remaining"). Tiered (named preset) keeps its preset pct;
+	// both paths still compute the legacy 200k boot fallback below as a display
+	// placeholder + the custom-tier absolute companion. Umbrella OFF stays
+	// byte-identical to v0.20.83 (default tier=low 0.5).
+	const umbrella = envBool("MEGACOMPACT_THREE_WAY_FAILBACK", true);
+	if (umbrella && !(process.env.MEGACOMPACT_TIER && process.env.MEGACOMPACT_TIER !== "")) {
+		tierPct = clamp(envFlag("MEGACOMPACT_THRESHOLD_PCT", 0.8), 0.1, 0.95);
+	}
+	// Boot fallback: sane gate before the first context event provides a window.
+	// (NO hardcoded window in the firing path — effectiveThresholdImpl defers
+	// when window unknown; this remains only a display placeholder + custom
+	// companion under the umbrella.) Env-overridable via
+	// MEGACOMPACT_DEFAULT_CONTEXT_WINDOW (see DEFAULT_CONTEXT_WINDOW).
+	const thresholdTokens = Math.round(tierPct * DEFAULT_CONTEXT_WINDOW);
+	return { tier, tierPct, thresholdTokens };
+}
+
+/** Clamp `n` into [lo, hi]; non-finite → fallback. */
+function clamp(n: number, lo: number, hi: number): number {
+	if (!Number.isFinite(n)) return lo;
+	return Math.min(hi, Math.max(lo, n));
 }
 
 /**
@@ -187,32 +133,36 @@ function resolveThreshold(): {
  * unit-testable without the pi runtime.
  */
 export function effectiveThresholdTokens(opts: {
-  tierPct: number | null;
-  fallbackThreshold: number;
-  window: number;
-  explicitThreshold?: number;
+	tierPct: number | null;
+	fallbackThreshold: number;
+	window: number;
+	explicitThreshold?: number;
 }): number {
-  if (opts.tierPct == null) {
-    // custom: absolute threshold, never percent-scaled
-    return opts.explicitThreshold ?? opts.fallbackThreshold;
-  }
-  if (opts.window > 0) return Math.round(opts.tierPct * opts.window);
-  return opts.fallbackThreshold;
+	if (opts.tierPct == null) {
+		// custom: absolute threshold, never percent-scaled
+		return opts.explicitThreshold ?? opts.fallbackThreshold;
+	}
+	if (opts.window > 0) return Math.round(opts.tierPct * opts.window);
+	return opts.fallbackThreshold;
 }
 
 /**
  * Resolve the optional manual arming-floor override (MEGACOMPACT_FAST_GATE_PCT).
  * Kept for backward-compat: when unset, the default arming floor equals the
  * tier's percent threshold (tierPct*100) so the dashboard stays consistent;
- * `custom` (tierPct null) falls back to the legacy 70% default.
+ * `custom` (tierPct null — an explicit absolute opt-out of percent scaling by
+ * design) has no tier fraction to derive from, so it falls back to the named
+ * DEFAULT_FAST_GATE_PCT_CUSTOM. Env-overridable like every other default here.
  */
+export const DEFAULT_FAST_GATE_PCT_CUSTOM = 70;
+
 function resolveFastGatePct(tierPct: number | null): number {
-  const raw = process.env.MEGACOMPACT_FAST_GATE_PCT;
-  if (raw != null && raw !== "") {
-    const n = Number(raw);
-    if (Number.isFinite(n)) return n;
-  }
-  return tierPct != null ? Math.round(tierPct * 100) : 70;
+	const raw = process.env.MEGACOMPACT_FAST_GATE_PCT;
+	if (raw != null && raw !== "") {
+		const n = Number(raw);
+		if (Number.isFinite(n)) return n;
+	}
+	return tierPct != null ? Math.round(tierPct * 100) : DEFAULT_FAST_GATE_PCT_CUSTOM;
 }
 
 /**
@@ -223,59 +173,150 @@ function resolveFastGatePct(tierPct: number | null): number {
  * "how full" signal that drives the tier label, trim depth, and memory cadence.)
  */
 export {
-  pressureFromPct,
-  preserveRecentForPressure,
-  pressureRatio,
-  pressureBand,
-  memoryReviewCadence,
-  type PressureBand,
+	pressureFromPct,
+	preserveRecentForPressure,
+	pressureRatio,
+	pressureBand,
+	memoryReviewCadence,
+	type PressureBand,
 } from "../src/config.js";
 
 /** Build the resolved config from env + defaults. */
 export function loadConfig(): MegaConfig {
-  const { tier, tierPct, thresholdTokens } = resolveThreshold();
-  // S29: optional percent-based fire-point override for tiered configs.
-  // null = inherit tierPct (default; preserves existing fire points). Clamped
-  // to [0.1, 1] so a bogus env can't disable or invert the gate. Ignored by
-  // the `custom` tier (tierPct null) which keeps the absolute token gate.
-  const aptRaw = process.env.MEGACOMPACT_AUTO_PCT_TRIGGER;
-  const autoPctTrigger =
-    aptRaw && aptRaw !== "" && Number.isFinite(Number(aptRaw))
-      ? Math.min(1, Math.max(0.1, Number(aptRaw)))
-      : null;
-  return {
-    tier,
-    tierPct,
-    // Global default; the live store/dashboard are rebound per-repo at runtime
-    // via MegaRuntime.bindRepo() so each git repo gets its own isolated state dir.
-    stateDir: process.env.MEGACOMPACT_STATE_DIR ?? STATE_DIR_DEFAULT,
-    fastGatePct: resolveFastGatePct(tierPct),
-    thresholdTokens,
-    anchorUserMessages: envFlag("MEGACOMPACT_ANCHOR_USER_MESSAGES", 3),
-    preserveRecent: envFlag("MEGACOMPACT_PRESERVE_RECENT", 4),
-    preserveRecentMin: envFlag("MEGACOMPACT_PRESERVE_RECENT_MIN", 2),
-    auto: envBool("MEGACOMPACT_AUTO", true),
-    autoInline: envBool("MEGACOMPACT_AUTO_INLINE", true),
-    autoContinueLengthStop: envBool("MEGACOMPACT_AUTO_CONTINUE_LENGTH_STOP", true),
-    autoRetryTransientMax: envFlag("MEGACOMPACT_AUTO_RETRY_TRANSIENT_MAX", 5),
-    autoRetryPermanentMax: envFlag("MEGACOMPACT_AUTO_RETRY_PERMANENT_MAX", 1),
-    raceGuardStrict: envBool("MEGACOMPACT_RACE_GUARD_STRICT", true),
-    maxConsecutiveErrors: envFlag("MEGACOMPACT_MAX_CONSECUTIVE_ERRORS", 10),
-    errorRetryHardStop: envBool("MEGACOMPACT_ERROR_RETRY_HARD_STOP", false),
-    autoPctTrigger,
-    autoInlineK: envFlag("MEGACOMPACT_AUTO_INLINE_K", 3),
-    dedupSim: Number(process.env.MEGACOMPACT_DEDUP_SIM ?? "0.9"),
-    raptorEnabled: envBool("MEGACOMPACT_RAPTOR_ENABLED", true),
-    legacyDurableTrim: envBool("MEGACOMPACT_LEGACY_DURABLE_TRIM", false),
-    dbMirror: envBool("MEGACOMPACT_DB_MIRROR", false),
-    crossRepoEnabled: envBool("MEGACOMPACT_CROSSREPO_ENABLED", true),
-    crossRepoCosine: Number(process.env.MEGACOMPACT_CROSSREPO_COSINE ?? "0.90"),
-    memoryAutoReview: envBool("MEGACOMPACT_MEMORY_AUTO_REVIEW", true),
-    memoryReviewInterval: envFlag("MEGACOMPACT_MEMORY_REVIEW_INTERVAL", 10),
-    recallMaxTokens: envFlag("MEGACOMPACT_RECALL_MAX_TOKENS", 1500),
-    windowDedupe: envBool("MEGACOMPACT_WINDOW_DEDUPE", true),
-    debug: envBool("MEGACOMPACT_DEBUG", false),
-  };
+	const { tier, tierPct, thresholdTokens } = resolveThreshold();
+	// S29: optional percent-based fire-point override for tiered configs.
+	// null = inherit tierPct (default; preserves existing fire points). Clamped
+	// to [0.1, 1] so a bogus env can't disable or invert the gate. Ignored by
+	// the `custom` tier (tierPct null) which keeps the absolute token gate.
+	const aptRaw = process.env.MEGACOMPACT_AUTO_PCT_TRIGGER;
+	const autoPctTrigger =
+		aptRaw && aptRaw !== "" && Number.isFinite(Number(aptRaw))
+			? Math.min(1, Math.max(0.1, Number(aptRaw)))
+			: null;
+	return {
+		tier,
+		tierPct,
+		// Global default; the live store/dashboard are rebound per-repo at runtime
+		// via MegaRuntime.bindRepo() so each git repo gets its own isolated state dir.
+		stateDir: process.env.MEGACOMPACT_STATE_DIR ?? STATE_DIR_DEFAULT,
+		fastGatePct: resolveFastGatePct(tierPct),
+		thresholdTokens,
+		anchorUserMessages: envFlag("MEGACOMPACT_ANCHOR_USER_MESSAGES", 3),
+		preserveRecent: envFlag("MEGACOMPACT_PRESERVE_RECENT", 4),
+		preserveRecentMin: envFlag("MEGACOMPACT_PRESERVE_RECENT_MIN", 2),
+		auto: envBool("MEGACOMPACT_AUTO", true),
+		autoInline: envBool("MEGACOMPACT_AUTO_INLINE", true),
+		autoContinueLengthStop: envBool(
+			"MEGACOMPACT_AUTO_CONTINUE_LENGTH_STOP",
+			true,
+		),
+		autoRetryTransientMax: envFlag("MEGACOMPACT_AUTO_RETRY_TRANSIENT_MAX", 5),
+		autoRetryPermanentMax: envFlag("MEGACOMPACT_AUTO_RETRY_PERMANENT_MAX", 1),
+		raceGuardStrict: envBool("MEGACOMPACT_RACE_GUARD_STRICT", true),
+		maxConsecutiveErrors: envFlag("MEGACOMPACT_MAX_CONSECUTIVE_ERRORS", 10),
+		errorRetryHardStop: envBool("MEGACOMPACT_ERROR_RETRY_HARD_STOP", false),
+		errorRetryBackoffMs: envFlag("MEGACOMPACT_ERROR_RETRY_BACKOFF_MS", 5000),
+		errorRetrySessionMax: envFlag("MEGACOMPACT_ERROR_RETRY_SESSION_MAX", 3),
+		poisonedContextRepeatThreshold: envFlag(
+			"MEGACOMPACT_POISONED_REPEAT_THRESHOLD",
+			3,
+		),
+		providerOutageAdviseThreshold: envFlag(
+			"MEGACOMPACT_PROVIDER_OUTAGE_THRESHOLD",
+			3,
+		),
+		advisoryChannel: envBool("MEGACOMPACT_ADVISORY_CHANNEL", true),
+		autoPctTrigger,
+		autoInlineK: envFlag("MEGACOMPACT_AUTO_INLINE_K", 3),
+		dedupSim: envFlag("MEGACOMPACT_DEDUP_SIM", 0.9),
+		raptorEnabled: envBool("MEGACOMPACT_RAPTOR_ENABLED", true),
+		legacyDurableTrim: envBool("MEGACOMPACT_LEGACY_DURABLE_TRIM", false),
+		dbMirror: envBool("MEGACOMPACT_DB_MIRROR", false),
+		// S49: isolated per-turn store (turns.db). Default ON. OFF = legacy main-db
+		// turn path (S48 behavior). Mirrors src/config/turns.ts TURNS_DB_ENABLED.
+		turnsDbEnabled: envBool("MEGACOMPACT_TURNS_DB", true),
+		autoWikiEnabled: envBool("MEGACOMPACT_AUTO_WIKI", true),
+		crossRepoEnabled: envBool("MEGACOMPACT_CROSSREPO_ENABLED", true),
+		crossRepoCosine: envFlag("MEGACOMPACT_CROSSREPO_COSINE", 0.9),
+		// 3WF-3: SAME-repo recall cosine floor applied by the 3-source validator to
+		// the top winner. SEPARATE from crossRepoCosine (S17, default 0.90, stricter
+		// and cross-repo only). This same-repo floor is permissive by default (0.12)
+		// so recall still surfaces loosely-relevant within-repo context while
+		// rejecting effectively-unrelated hits. Mirrors src/config.ts RECALL_MIN_COSINE.
+		// E1 follow-up (PR #18 review): envFlag (Number.isFinite-guarded) like the
+		// dedupSim/crossRepoCosine fix in PR #18 — a typo'd env var must fall back
+		// to 0.12, not yield NaN.
+		recallMinCosine: envFlag("MEGACOMPACT_RECALL_MIN_COSINE", 0.12),
+		memoryAutoReview: envBool("MEGACOMPACT_MEMORY_AUTO_REVIEW", true),
+		memoryReviewInterval: envFlag("MEGACOMPACT_MEMORY_REVIEW_INTERVAL", 10),
+		recallMaxTokens: envFlag("MEGACOMPACT_RECALL_MAX_TOKENS", 1500),
+		// Phase H: output-error catch — trip compaction on a truncated model output
+		// (S28 stopReason==='length'). Default ON; OFF byte-identical pre-H.
+		outputErrorCompact: envBool("MEGACOMPACT_OUTPUT_ERROR_COMPACT", true),
+		// v0.21.9 OUTPUT-HEADROOM GATE: fire compaction BEFORE the request
+		// overflows the model window (input + output reserve + margin >= window),
+		// not after. Percent-based: the reserve scales with the model's own window
+		// so the math holds at every window size (32k…5M). Default ON;
+		// OFF = byte-identical pre-v0.21.9 (2026-08-19 32k incident fix).
+		overflowHeadroom: envBool("MEGACOMPACT_OVERFLOW_HEADROOM", true),
+		// v0.21.9: fallback OUTPUT reserve as a FRACTION of the context window,
+		// used when the model's declared maxTokens is absent or implausible
+		// (0 / sentinel 1e9/1e38 / >= window). Clamped [0.1, 0.95]; default 0.30.
+		// When maxTokens IS plausible the declared value wins (vLLM reserves the
+		// full maxTokens) — this fraction is only the fallback.
+		outputReservePct: clamp(envFlag("MEGACOMPACT_OUTPUT_RESERVE_PCT", 0.3), 0.1, 0.95),
+		windowDedupe: envBool("MEGACOMPACT_WINDOW_DEDUPE", true),
+		recallTailInject: envBool("MEGACOMPACT_RECALL_TAIL_INJECT", true),
+		// 3WF-1: TriggerGuard — guarantee a staged recall block on every context
+		// event even when session_start never fires. Default ON; OFF = byte-identical.
+		threeWayFailback: envBool("MEGACOMPACT_THREE_WAY_FAILBACK", true),
+		// Sprint A: Mega↔ithacus bridge — gate the child extension + bridge usage.
+		// Default ON; OFF (=0/`=false`) = byte-identical pre-bridge behavior.
+		// Runtime reads envBool(plain key), mirroring threeWayFailback (plain-write
+		// convention, not _DISABLED).
+		ithacusBridge: envBool("MEGACOMPACT_ITHACUS_BRIDGE", true),
+		// 3WF-2: ThrashGuard re-arm budget as a fraction of effectiveThreshold.
+		// 0.10 default (10% of the effective threshold) — see mega-config-types.
+		// Clamped to [0.01, 0.5]: below 1% the guard is almost never armed (any
+		// growth re-fires, defeating the anti-thrash purpose); above 50% it would
+		// suppress legitimate re-fires for half the window. Env-overridable.
+		thrashRearmPct: clamp(envFlag("MEGACOMPACT_THRASH_REARM_PCT", 0.1), 0.01, 0.5),
+		// PC-A: positive sprint flag, default ON. =0 byte-identical to the
+		// pre-change OFF state (single gate lives at the call site in tailResult.ts).
+		messageSeparation: envBool("MEGACOMPACT_MESSAGE_SEPARATION", true),
+		// positive sprint flag: default ON, =0 byte-identical to OFF
+		cacheStriping: envBool("MEGACOMPACT_CACHE_STRIPING", true),
+		tuiWidget: envBool("MEGACOMPACT_TUI_WIDGET", true),
+		ragQueryReformulation: envBool("MEGACOMPACT_QUERY_REFORMULATION", false),
+		ragTieredRouter: envBool("MEGACOMPACT_TIERED_ROUTER", false),
+		ragRecallMetrics: envBool("MEGACOMPACT_RECALL_METRICS", false),
+		ragMemoryGraph: envBool("MEGACOMPACT_MEMORY_GRAPH", false),
+		wikiSeedFromTurns: envBool("MEGACOMPACT_WIKI_SEED_FROM_TURNS", true),
+		memoryGraphSeedTurns: envBool("MEGACOMPACT_MEMORY_GRAPH_SEED_TURNS", true),
+		memoryGraphSeedTurnContent: envBool("MEGACOMPACT_MEMORY_GRAPH_SEED_TURN_CONTENT", true),
+		memoryGraphSeedMemories: envBool("MEGACOMPACT_MEMORY_GRAPH_SEED_MEMORIES", true),
+		memoryGraphCrossTypeThreshold: envFlag("MEGACOMPACT_MEMORY_GRAPH_CROSS_TYPE_THRESHOLD", 0.85),
+		memoryGraphWithinTypeThreshold: envFlag("MEGACOMPACT_MEMORY_GRAPH_WITHIN_TYPE_THRESHOLD", 0.7),
+		contextHealth: envBool("MEGACOMPACT_CONTEXT_HEALTH", true),
+		contextHealthDrift: envBool("MEGACOMPACT_CONTEXT_HEALTH_DRIFT", true),
+		contextHealthOutputQuality: envBool("MEGACOMPACT_CONTEXT_HEALTH_OUTPUT_QUALITY", true),
+		contextHealthCachePoison: envBool("MEGACOMPACT_CONTEXT_HEALTH_CACHE_POISON", true),
+		contextHealthMitigate: envBool("MEGACOMPACT_CONTEXT_HEALTH_MITIGATE", false),
+		// v0.21.12: invisible-overhead calibration — add the provider's fixed
+		// request overhead H (system+tools+extension prepends, never in the
+		// transcript) back into the token estimate for the headroom gate / tail
+		// cap. H is an EMA of observed wire samples per model, else
+		// wireOverheadDefaultPct × window. Default ON; OFF = byte-identical
+		// v0.21.11 (every H term is 0). Closes attempt #9 of the 32k overflow loop.
+		wireOverhead: envBool("MEGACOMPACT_WIRE_OVERHEAD", true),
+		// v0.21.12: fallback H as a fraction of the window when no EMA sample
+		// exists yet. Clamped [0, 0.85]; default 0.15. Percent-based.
+		wireOverheadDefaultPct: clamp(envFlag("MEGACOMPACT_WIRE_OVERHEAD_DEFAULT_PCT", 0.15), 0, 0.85),
+		// D.1: env-overridable recompact delta (minimum context growth % before
+		// re-compacting instead of replaying the cached live trim). Default 50.
+		recompactPctDelta: envFlag("MEGACOMPACT_RECOMPACT_PCT_DELTA", 50),
+		debug: envBool("MEGACOMPACT_DEBUG", false),
+	};
 }
 
 /**
@@ -290,16 +331,16 @@ export function loadConfig(): MegaConfig {
  * non-git directory (caller falls back to a global state dir).
  */
 export function resolveRepoRoot(cwd: string): string | undefined {
-  try {
-    const out = execSync("git rev-parse --show-toplevel", {
-      cwd,
-      encoding: "utf-8",
-      stdio: ["ignore", "pipe", "ignore"],
-    }).trim();
-    return out || undefined;
-  } catch {
-    return undefined;
-  }
+	try {
+		const out = execSync("git rev-parse --show-toplevel", {
+			cwd,
+			encoding: "utf-8",
+			stdio: ["ignore", "pipe", "ignore"],
+		}).trim();
+		return out || undefined;
+	} catch {
+		return undefined;
+	}
 }
 
 /**
@@ -308,7 +349,7 @@ export function resolveRepoRoot(cwd: string): string | undefined {
  * cwds (the explicit MEGACOMPACT_STATE_DIR override, if set).
  */
 export function repoStateDir(cwd: string, fallback: string): string {
-  const root = resolveRepoRoot(cwd);
-  if (!root) return fallback;
-  return join(root, ".pi", "mega-compact");
+	const root = resolveRepoRoot(cwd);
+	if (!root) return fallback;
+	return join(root, ".pi", "mega-compact");
 }

@@ -70,21 +70,42 @@ export default function ReposTab(): React.ReactElement {
 	const repos = indexData.repos;
 	const servers = serversData?.servers ?? [];
 
+	if (repos.length === 0) {
+		return (
+			<div className="flex flex-col gap-4">
+				<SummaryTiles
+					totalRepos={0}
+					totalCheckpoints={0}
+					totalTokensSaved={0}
+					compressedOriginalBytes={0}
+				/>
+				<div className="tab-stub">
+					<h3>Repositories / Memory</h3>
+					<p>
+						Repo memory appears after the first compaction. Compaction fires
+						when context crosses the tier threshold (~50-70% of the window).
+						Run a longer session or lower the compaction tier to see it sooner.
+					</p>
+				</div>
+			</div>
+		);
+	}
+
 	return (
-		<div className="repos-tab">
+		<div className="flex flex-col gap-4">
 			<SummaryTiles
 				totalRepos={summary?.totalRepos ?? 0}
 				totalCheckpoints={summary?.totalCheckpoints ?? 0}
 				totalTokensSaved={summary?.totalTokensSaved ?? 0}
 				compressedOriginalBytes={summary?.totalCompressedOriginalBytes ?? 0}
 			/>
-			<h2 className="section-header">All Repositories</h2>
+			<h2 className="font-heading text-lg font-semibold">All Repositories</h2>
 			<RepoTable repos={repos} onSelect={setSelected} />
-			<h2 className="section-header">
+			<h2 className="font-heading text-lg font-semibold">
 				Active Repos — Live Cache Hits &amp; Compactions
 			</h2>
 			<ActiveReposTable servers={servers} />
-			<h2 className="section-header">Savings by Model</h2>
+			<h2 className="font-heading text-lg font-semibold">Savings by Model</h2>
 			<SavingsByModelTable repos={repos} />
 			{selected && (
 				<RepoDetailModal repo={selected} onClose={() => setSelected(null)} />

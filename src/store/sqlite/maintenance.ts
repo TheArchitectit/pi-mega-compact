@@ -4,8 +4,9 @@
  * All pi-agnostic, all parameterized (PREVENT-002), all local (PREVENT-PI-004).
  * Exposed via the /mega-db-* slash commands in extensions/mega-db-cmds.ts.
  */
-import { statSync } from "node:fs";
+import { statSync, mkdirSync, existsSync } from "node:fs";
 import { join } from "node:path";
+import { tmpdir } from "node:os";
 import { getStateDir } from "../../store.js";
 import { openStore, withTx } from "./utils.js";
 
@@ -36,7 +37,7 @@ const DB_TABLE_NAMES = [
   "checkpoint_epochs",
   "dedup_mirror",
   "memories",
-  "dedup_stats",
+  "meta",
   "daily_log",
 ] as const;
 
@@ -101,6 +102,24 @@ export interface MaintenanceResult {
 }
 
 /**
+ * Lightweight temp backup of the main sqlite.db via VACUUM INTO.
+ * 
+ * Creates a one-off backup in the OS tmpdir. Returns the backup path.
+ * VACUUM INTO produces a clean, defragmented copy — also serves as a
+ * pre-op safeguard for any destructive maintenance action.
+ */
+export function backupDb(stateDir: string = getStateDir()): string {
+  const backupDir = join(tmpdir(), "pi-mega-compact-backups");
+  if (!existsSync(backupDir)) mkdirSync(backupDir, { recursive: true });
+  const ts = Date.now();
+  const backupPath = join(backupDir, `sqlite-${ts}.db`);
+  const db = openStore(stateDir);
+  // guardrails-disable-next-line PREVENT-002: path built from tmpdir + timestamp, not user input
+  db.exec(`VACUUM INTO '${backupPath.replace(/'/g, "''")}'`);
+  return backupPath;
+}
+
+/**
  * Prune raw_transcript + checkpoint_epochs rows older than `daysOld`.
  * Uses `message_timestamp` (raw_transcript) and `created_at` (epochs), both
  * epoch-ms. Returns the total deleted rows + reclaimed disk bytes.
@@ -136,7 +155,7 @@ export function pruneOldRows(stateDir: string = getStateDir(), daysOld = 30): Ma
   // dedup_mirror: cascade-delete orphan rows whose ref_count has dropped to 0
   // after the raw_transcript deletes. Safe even if FK is off (raw_transcript has
   // no FK to dedup_mirror; ref_count is maintained by the dedup pipeline).
-  const delDedup = db.prepare(`DELETE FROM dedup_mirror WHERE ref_count <= 0`).run() as {
+  const delDedup = db.prepare(`DELETE FROM dedup_mirror WHERE content_hash NOT IN (SELECT DISTINCT content_ref FROM raw_transcript WHERE content_ref IS NOT NULL)`).run() as {
     changes?: number;
   } | undefined;
   const dedupDeleted = delDedup?.changes ?? 0;

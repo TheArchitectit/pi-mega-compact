@@ -9,6 +9,7 @@
 import type React from "react";
 import { useMemo } from "react";
 import type { IndexesIndexRow } from "@contracts";
+import { computeCacheSavings } from "@pricing";
 
 export interface SavingsByModelTableProps {
 	repos: IndexesIndexRow[];
@@ -29,6 +30,8 @@ interface ModelGroup {
 	maxTokens: number[];
 	reasoning: boolean | null;
 	lastAt: number;
+	cacheRead: number;
+	cacheWrite: number;
 }
 
 /** Collapse numeric samples: "—" | single | "lo–hi" (matches html.ts). */
@@ -71,6 +74,8 @@ function aggregate(repos: IndexesIndexRow[]): ModelGroup[] {
 				maxTokens: [],
 				reasoning: null,
 				lastAt: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
 			};
 		}
 		const g = map[key];
@@ -87,6 +92,8 @@ function aggregate(repos: IndexesIndexRow[]): ModelGroup[] {
 		if (r.contextWindow) g.ctxWindows.push(r.contextWindow);
 		if (r.maxTokens) g.maxTokens.push(r.maxTokens);
 		if (r.reasoning != null) g.reasoning = r.reasoning;
+		if (r.providerCacheRead) g.cacheRead += r.providerCacheRead;
+		if (r.providerCacheWrite) g.cacheWrite += r.providerCacheWrite;
 		if (r.lastCompactedAt && r.lastCompactedAt > g.lastAt)
 			g.lastAt = r.lastCompactedAt;
 	}
@@ -114,9 +121,9 @@ export function SavingsByModelTable({
 	return (
 		<div className="savings-by-model">
 			<p className="legend-note">
-				How much context &amp; cost mega-compact has reclaimed, grouped by
-				the model you were running. Compression ratio reflects
-				workload/content, not model quality.
+				How much context &amp; cost mega-compact has reclaimed, grouped by the
+				model you were running. Compression ratio reflects workload/content, not
+				model quality.
 			</p>
 			<div className="table-scroll">
 				<table className="savings-table">
@@ -151,63 +158,65 @@ export function SavingsByModelTable({
 								Out $/tok
 							</th>
 							<th className="num">$ Saved</th>
+							<th
+								className="num"
+								title="Provider prompt-cache hit rate (reads / reads+writes+tokens_in)"
+							>
+								Cache Hit %
+							</th>
+							<th
+								className="num"
+								title="Estimated provider prompt-cache savings (read tokens * 0.9 * inputRate − write tokens * 0.25 * inputRate)"
+							>
+								Cache $ Saved
+							</th>
 							<th className="num">Last Used</th>
 						</tr>
 					</thead>
 					<tbody>
 						{groups.length === 0 && (
 							<tr>
-								<td colSpan={14} className="repo-empty">
+								<td colSpan={16} className="repo-empty">
 									No repositories registered yet.
 								</td>
 							</tr>
 						)}
 						{groups.map((g) => {
 							const freed = (g.tokensIn || 0) - (g.tokensOut || 0);
-							const usd =
-								g.usd > 0 ? `$${g.usd.toFixed(4)}` : "\u2014";
+							const usd = g.usd > 0 ? `$${g.usd.toFixed(4)}` : "\u2014";
 							const when = g.lastAt
 								? new Date(g.lastAt).toLocaleString()
 								: "\u2014";
 							const reas =
-								g.reasoning == null
-									? "\u2014"
-									: g.reasoning
-										? "yes"
-										: "no";
+								g.reasoning == null ? "\u2014" : g.reasoning ? "yes" : "no";
 							return (
 								<tr key={g.model}>
 									<td className="repo-model">{g.model}</td>
 									<td>{g.provider}</td>
-									<td className="num">
-										{g.tokensIn.toLocaleString()}
-									</td>
-									<td className="num">
-										{g.tokensOut.toLocaleString()}
-									</td>
-									<td className="num">
-										{freed.toLocaleString()}
-									</td>
-									<td className="num">
-										{collapseNum(g.ctxWindows)}
-									</td>
-									<td className="num">
-										{collapseNum(g.maxTokens)}
-									</td>
+									<td className="num">{g.tokensIn.toLocaleString()}</td>
+									<td className="num">{g.tokensOut.toLocaleString()}</td>
+									<td className="num">{freed.toLocaleString()}</td>
+									<td className="num">{collapseNum(g.ctxWindows)}</td>
+									<td className="num">{collapseNum(g.maxTokens)}</td>
 									<td className="num">{reas}</td>
-									<td className="num">
-										{g.sessions.toLocaleString()}
-									</td>
-									<td className="num">
-										{g.checkpoints.toLocaleString()}
-									</td>
-									<td className="num">
-										{collapseRate(g.inRates)}
-									</td>
-									<td className="num">
-										{collapseRate(g.outRates)}
-									</td>
+									<td className="num">{g.sessions.toLocaleString()}</td>
+									<td className="num">{g.checkpoints.toLocaleString()}</td>
+									<td className="num">{collapseRate(g.inRates)}</td>
+									<td className="num">{collapseRate(g.outRates)}</td>
 									<td className="num">{usd}</td>
+									<td className="num">
+										{g.cacheRead > 0
+											? `${(
+													(g.cacheRead * 100) /
+														(g.cacheRead + g.cacheWrite + g.tokensIn || 1)
+												).toFixed(1)}%`
+											: "—"}
+									</td>
+									<td className="num">
+										{g.cacheRead > 0
+											? `$${computeCacheSavings(g.cacheRead, g.cacheWrite, g.inRates[0] || 0).netSaved.toFixed(4)}`
+											: "—"}
+									</td>
 									<td className="num">{when}</td>
 								</tr>
 							);
@@ -216,10 +225,10 @@ export function SavingsByModelTable({
 				</table>
 			</div>
 			<p className="legend-note">
-				Tokens In = Σ original region tokens dropped by compaction. Tokens
-				Out = Σ compacted summary tokens still retained in context. Freed =
-				Tokens In − Tokens Out (net context reclaimed). Ctx Window / Max Out
-				/ Reas. come from the latest captured model snapshot for each repo.
+				Tokens In = Σ original region tokens dropped by compaction. Tokens Out =
+				Σ compacted summary tokens still retained in context. Freed = Tokens In
+				− Tokens Out (net context reclaimed). Ctx Window / Max Out / Reas. come
+				from the latest captured model snapshot for each repo.
 			</p>
 		</div>
 	);
