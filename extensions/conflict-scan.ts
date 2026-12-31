@@ -49,7 +49,12 @@ const MARKERS = {
 	// Directly competes with our conversation compaction.
 	compaction: [
 		"session_before_compact",
-		"session_compact",
+		// "session_compact" is deliberately NOT a marker (issue #14): it is the
+		// subscriber-side event — pi.on("session_compact", ...) reacts to a
+		// compaction that already happened and never produces one. Matching the
+		// bare name flags pure listeners (e.g. pi-subagents' watchdog reset) as
+		// rival compactors. The remaining markers cover every producer: calling
+		// compactSession/autoCompact/auto_compact, or hooking session_before_compact.
 		"compactSession",
 		"autoCompact",
 		"auto_compact",

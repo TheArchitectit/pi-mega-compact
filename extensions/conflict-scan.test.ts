@@ -127,3 +127,64 @@ test("collectScanRoots falls back to node_modules + user dir when no override", 
 	const roots = collectScanRoots();
 	assert.ok(Array.isArray(roots), "collectScanRoots must return an array");
 });
+
+// --- issue #14: session_compact is a subscriber event, not a producer marker ---
+
+test("does not flag a session_compact listener as a rival compactor (issue #14)", () => {
+	const root = fixture((r) => {
+		const ext = join(r, "pi-subagents-like-listener");
+		mkdirSync(ext, { recursive: true });
+		writeFileSync(
+			join(ext, "package.json"),
+			JSON.stringify({
+				name: "pi-subagents-like-listener",
+				pi: { extensions: ["src/watchdog/register-main.ts"] },
+			}),
+		);
+		// The exact pattern reported in issue #14: a watchdog reset that
+		// *reacts* to a compaction. It never compacts anything itself.
+		writeFileSync(
+			join(ext, "register-main.ts"),
+			'pi.on("session_compact", () => runtime.reset("session compact", { clearScope: true }));\n',
+		);
+	});
+	process.env.MEGACOMPACT_EXT_SCAN_DIR = root;
+	try {
+		const { conflicts } = detectConflicts();
+		const hit = conflicts.find((c) => c.kind === "compaction");
+		assert.ok(!hit, "a session_compact subscriber must not be flagged as a compaction conflict");
+		assert.equal(conflicts.length, 0, "pure listeners produce no conflict of any kind");
+	} finally {
+		delete process.env.MEGACOMPACT_EXT_SCAN_DIR;
+	}
+});
+
+test("still detects a producer compactor via the remaining markers (regression)", () => {
+	const root = fixture((r) => {
+		const ext = join(r, "rival-compactor");
+		mkdirSync(ext, { recursive: true });
+		writeFileSync(
+			join(ext, "package.json"),
+			JSON.stringify({ name: "rival-compactor", pi: { extensions: ["index.ts"] } }),
+		);
+		writeFileSync(
+			join(ext, "index.ts"),
+			'export function compactSession() {}\npi.on("session_before_compact", () => {});\n',
+		);
+	});
+	process.env.MEGACOMPACT_EXT_SCAN_DIR = root;
+	try {
+		const { conflicts } = detectConflicts();
+		const hit = conflicts.find((c) => c.package === "rival-compactor");
+		assert.ok(hit, "expected rival-compactor to be flagged");
+		assert.equal(hit!.kind, "compaction");
+		assert.equal(hit!.severity, "high");
+		assert.ok(
+			hit!.evidence.includes("compactSession") ||
+				hit!.evidence.includes("session_before_compact"),
+			"evidence should name a producer-side marker",
+		);
+	} finally {
+		delete process.env.MEGACOMPACT_EXT_SCAN_DIR;
+	}
+});
